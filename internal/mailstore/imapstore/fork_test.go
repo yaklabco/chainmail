@@ -3,11 +3,12 @@ package imapstore
 import (
 	"testing"
 
-	"github.com/emersion/go-imap/v2"
+	imap "github.com/yaklabco/chainmail/internal/goimap"
 )
 
 // TestForkExtensionsPresent fails to build against upstream go-imap, which
-// has none of these. It proves the replace directive points at the fork.
+// has none of these. It proves the copy in internal/goimap carries the
+// Gmail extensions chainmail needs.
 func TestForkExtensionsPresent(t *testing.T) {
 	t.Parallel()
 	criteria := imap.SearchCriteria{GmailRaw: []string{"in:inbox"}, GmailMsgID: []uint64{1}, GmailThreadID: []uint64{2}}

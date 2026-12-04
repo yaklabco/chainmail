@@ -8,8 +8,7 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/emersion/go-imap/v2"
-
+	imap "github.com/yaklabco/chainmail/internal/goimap"
 	"github.com/yaklabco/chainmail/internal/mailstore"
 	"github.com/yaklabco/chainmail/internal/ref"
 )

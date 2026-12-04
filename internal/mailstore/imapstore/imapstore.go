@@ -13,11 +13,11 @@ import (
 	"slices"
 	"time"
 
-	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/emersion/go-message/charset"
 
 	"github.com/yaklabco/chainmail/internal/auth"
+	imap "github.com/yaklabco/chainmail/internal/goimap"
+	"github.com/yaklabco/chainmail/internal/goimap/imapclient"
 	"github.com/yaklabco/chainmail/internal/provider"
 )
 

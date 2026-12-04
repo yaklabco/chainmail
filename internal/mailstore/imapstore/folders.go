@@ -7,9 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapclient"
-
+	imap "github.com/yaklabco/chainmail/internal/goimap"
+	"github.com/yaklabco/chainmail/internal/goimap/imapclient"
 	"github.com/yaklabco/chainmail/internal/mailstore"
 )
 

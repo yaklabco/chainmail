@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapserver"
-	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
 	"github.com/emersion/go-sasl"
 
 	"github.com/yaklabco/chainmail/internal/auth"
+	imap "github.com/yaklabco/chainmail/internal/goimap"
+	"github.com/yaklabco/chainmail/internal/goimap/imapserver"
+	"github.com/yaklabco/chainmail/internal/goimap/imapserver/imapmemserver"
 	"github.com/yaklabco/chainmail/internal/provider"
 	"github.com/yaklabco/chainmail/internal/testutil/saslx"
 	"github.com/yaklabco/chainmail/internal/testutil/tlstest"

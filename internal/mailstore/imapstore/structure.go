@@ -12,12 +12,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-message"
 	"github.com/emersion/go-message/charset"
 	"github.com/emersion/go-message/mail"
 	"github.com/emersion/go-message/textproto"
 
+	imap "github.com/yaklabco/chainmail/internal/goimap"
 	"github.com/yaklabco/chainmail/internal/mailstore"
 )
 

@@ -4,8 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/emersion/go-imap/v2"
-
+	imap "github.com/yaklabco/chainmail/internal/goimap"
 	"github.com/yaklabco/chainmail/internal/mailstore"
 )
 
