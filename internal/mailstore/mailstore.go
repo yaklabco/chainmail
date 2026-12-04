@@ -1,7 +1,8 @@
 // Package mailstore is chainmail's provider-neutral view of a mail account:
 // the interface the daemon reads and changes mail through and the types it
 // returns. internal/mailstore/imapstore implements it over IMAP, and
-// internal/mailstore/fake in memory for tests. Nothing here imports go-imap.
+// internal/mailstore/fake in memory for tests. Nothing here imports
+// internal/imap.
 package mailstore
 
 import (

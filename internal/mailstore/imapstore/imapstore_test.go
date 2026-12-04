@@ -12,9 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-imap/v2"
-
 	"github.com/yaklabco/chainmail/internal/auth"
+	"github.com/yaklabco/chainmail/internal/imap"
 	"github.com/yaklabco/chainmail/internal/provider"
 	"github.com/yaklabco/chainmail/internal/testutil/imaptest"
 	"github.com/yaklabco/chainmail/internal/testutil/tlstest"

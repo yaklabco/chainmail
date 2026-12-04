@@ -36,9 +36,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapclient"
-
+	"github.com/yaklabco/chainmail/internal/imap"
+	"github.com/yaklabco/chainmail/internal/imap/imapclient"
 	"github.com/yaklabco/chainmail/internal/provider"
 	"github.com/yaklabco/chainmail/internal/testutil/tlstest"
 )
@@ -398,7 +397,7 @@ func (s *Server) Append(user, folder, raw string, date time.Time, flags ...imap.
 }
 
 // AppendFlags is Append with the flags as strings, for tests outside the
-// IMAP packages, which do not import go-imap. Keywords such as "projectx"
+// IMAP packages, which do not import internal/imap. Keywords such as "projectx"
 // are flags too.
 func (s *Server) AppendFlags(user, folder, raw string, date time.Time, flags []string) (imap.UID, error) {
 	fl := make([]imap.Flag, len(flags))

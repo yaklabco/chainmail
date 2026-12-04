@@ -15,7 +15,7 @@
           pname = "chainmail";
           inherit version;
           src = ./.;
-          vendorHash = "sha256-/xOLisYDYai7TH36utvqFHJUlg+NGSLQQ4TbxiD4rVU=";
+          vendorHash = "sha256-QZSRJ03M9xqMIG1Uot63FGFERF0WTIuf9FjoMrStM7k=";
           subPackages = [ "cmd/chainmail" ];
           env.CGO_ENABLED = 0;
           ldflags = [ "-s" "-w" "-X github.com/yaklabco/chainmail/internal/version.Version=${version}" ];

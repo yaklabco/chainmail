@@ -5,8 +5,7 @@ package imapstore
 import (
 	"testing"
 
-	"github.com/emersion/go-imap/v2"
-
+	"github.com/yaklabco/chainmail/internal/imap"
 	"github.com/yaklabco/chainmail/internal/mailstore"
 	"github.com/yaklabco/chainmail/internal/mailstore/storetest"
 )
@@ -79,7 +78,7 @@ func doveRemote(user string) storetest.WatchRemote {
 	}
 }
 
-// doveFlags converts flag names to go-imap flags without the validation
+// doveFlags converts flag names to imap.Flag values without the validation
 // imapFlags (write.go) does: a seeded message's flags are the test's own.
 func doveFlags(names []string) []imap.Flag {
 	flags := make([]imap.Flag, len(names))

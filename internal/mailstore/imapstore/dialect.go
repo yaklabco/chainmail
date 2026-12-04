@@ -9,8 +9,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/emersion/go-imap/v2"
-
+	"github.com/yaklabco/chainmail/internal/imap"
 	"github.com/yaklabco/chainmail/internal/mailstore"
 	"github.com/yaklabco/chainmail/internal/query"
 )
@@ -177,7 +176,7 @@ var headerKeys = map[query.Field]string{
 
 // minDate is the earliest SINCE or BEFORE date compileStandard sends. IMAP
 // servers keep internal dates as Unix times, an age as long as 9999y would
-// reach a negative year, and go-imap reads 0001-01-01 as no bound at all, so
+// reach a negative year, and internal/imap reads 0001-01-01 as no bound at all, so
 // earlier dates are refused rather than sent with a changed meaning.
 var minDate = time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)
 
@@ -282,7 +281,7 @@ func standardTerm(n *query.Node, now time.Time) (*imap.SearchCriteria, error) {
 				mailstore.ErrUnsupportedQuery, n.Field, n.Value, size, int64(maxSize))
 		}
 		if n.Field == query.FieldLarger {
-			// larger:0 drops out, as go-imap reads 0 as no bound. Every
+			// larger:0 drops out, as internal/imap reads 0 as no bound. Every
 			// message is larger than 0 bytes.
 			return &imap.SearchCriteria{Larger: size}, nil
 		}

@@ -8,8 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/emersion/go-imap/v2"
-
+	"github.com/yaklabco/chainmail/internal/imap"
 	"github.com/yaklabco/chainmail/internal/mailstore"
 	"github.com/yaklabco/chainmail/internal/query"
 )
@@ -122,7 +121,7 @@ func TestCompileStandard(t *testing.T) {
 		{"x -(a OR b)", &imap.SearchCriteria{Text: []string{"x"}, Not: []imap.SearchCriteria{{Or: [][2]imap.SearchCriteria{{text("a"), text("b")}}}}}},
 		// The largest sizes a 32-bit IMAP number holds.
 		{"larger:4294967295 smaller:4095M", &imap.SearchCriteria{Larger: 4294967295, Smaller: 4095 << 20}},
-		// Zero is go-imap's "no bound", so smaller:0, which no message
+		// Zero is internal/imap's "no bound", so smaller:0, which no message
 		// matches, becomes NOT ALL.
 		{"smaller:0", &nothing},
 		{"a OR smaller:0", &imap.SearchCriteria{Or: [][2]imap.SearchCriteria{{text("a"), nothing}}}},
