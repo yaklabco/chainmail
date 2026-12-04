@@ -22,8 +22,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	imap "github.com/yaklabco/chainmail/internal/goimap"
-	"github.com/yaklabco/chainmail/internal/goimap/imapclient"
+	"github.com/yaklabco/chainmail/internal/imap"
+	"github.com/yaklabco/chainmail/internal/imap/imapclient"
 	"github.com/yaklabco/chainmail/internal/mailstore"
 	"github.com/yaklabco/chainmail/internal/ref"
 )

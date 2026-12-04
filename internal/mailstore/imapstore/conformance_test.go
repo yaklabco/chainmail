@@ -5,8 +5,8 @@ import (
 	"crypto/tls"
 	"testing"
 
-	imap "github.com/yaklabco/chainmail/internal/goimap"
-	"github.com/yaklabco/chainmail/internal/goimap/imapclient"
+	"github.com/yaklabco/chainmail/internal/imap"
+	"github.com/yaklabco/chainmail/internal/imap/imapclient"
 	"github.com/yaklabco/chainmail/internal/mailstore"
 	"github.com/yaklabco/chainmail/internal/mailstore/storetest"
 	"github.com/yaklabco/chainmail/internal/testutil/fakegmail"

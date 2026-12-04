@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 
-	imap "github.com/yaklabco/chainmail/internal/goimap"
+	"github.com/yaklabco/chainmail/internal/imap"
 	"github.com/yaklabco/chainmail/internal/mailstore"
 	"github.com/yaklabco/chainmail/internal/ref"
 )

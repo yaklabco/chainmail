@@ -499,8 +499,8 @@ func (c *compiler) day(n *query.Node) (time.Time, error) {
 }
 
 // size compiles larger: and smaller:, both strict as IMAP's LARGER and
-// SMALLER. larger:0 is every message, as IMAP reads it (go-imap sends 0 as
-// no bound), and smaller:0 none.
+// SMALLER. larger:0 is every message, as IMAP reads it (internal/imap sends 0
+// as no bound), and smaller:0 none.
 func (c *compiler) size(n *query.Node) (string, []any, error) {
 	size, err := query.ParseSize(n.Value)
 	if err != nil {

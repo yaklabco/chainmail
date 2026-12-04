@@ -14,8 +14,8 @@ import (
 
 	"github.com/emersion/go-message/textproto"
 
-	imap "github.com/yaklabco/chainmail/internal/goimap"
-	"github.com/yaklabco/chainmail/internal/goimap/imapserver"
+	"github.com/yaklabco/chainmail/internal/imap"
+	"github.com/yaklabco/chainmail/internal/imap/imapserver"
 	"github.com/yaklabco/chainmail/internal/query"
 )
 
@@ -366,7 +366,7 @@ func supportedCriteria(c imap.SearchCriteria, top bool) imap.SearchCriteria {
 
 // unsupportedCriterion names the first criterion in c, or nested in its Not
 // and Or, that the fake does not implement. It inspects every field, so a
-// criterion added to go-imap later is refused until the fake learns it.
+// criterion added to internal/imap later is refused until the fake learns it.
 func unsupportedCriterion(c *imap.SearchCriteria, top bool) (string, bool) {
 	rest := reflect.ValueOf(supportedCriteria(*c, top))
 	for i := range rest.NumField() {

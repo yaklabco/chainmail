@@ -28,15 +28,10 @@ linters:
       - comments
     paths:
       - gen
-      # A copy of go-imap kept close to upstream. See internal/goimap/README.md.
-      - internal/goimap
 formatters:
   enable:
     - gofumpt
     - goimports
-  exclusions:
-    paths:
-      - internal/goimap
   settings:
     goimports:
       local-prefixes:

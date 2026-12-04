@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	imap "github.com/yaklabco/chainmail/internal/goimap"
-	"github.com/yaklabco/chainmail/internal/goimap/imapclient"
+	"github.com/yaklabco/chainmail/internal/imap"
+	"github.com/yaklabco/chainmail/internal/imap/imapclient"
 	"github.com/yaklabco/chainmail/internal/mailstore"
 )
 

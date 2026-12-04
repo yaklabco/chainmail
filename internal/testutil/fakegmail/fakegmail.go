@@ -89,8 +89,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	imap "github.com/yaklabco/chainmail/internal/goimap"
-	"github.com/yaklabco/chainmail/internal/goimap/imapserver"
+	"github.com/yaklabco/chainmail/internal/imap"
+	"github.com/yaklabco/chainmail/internal/imap/imapserver"
 	"github.com/yaklabco/chainmail/internal/provider"
 	"github.com/yaklabco/chainmail/internal/testutil/tlstest"
 )

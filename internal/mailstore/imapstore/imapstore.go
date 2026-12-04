@@ -1,5 +1,5 @@
 // Package imapstore talks to IMAP servers. It is the only production package
-// that imports go-imap, so the library can be patched or replaced in one place.
+// that imports internal/imap, the IMAP protocol code.
 package imapstore
 
 import (
@@ -16,8 +16,8 @@ import (
 	"github.com/emersion/go-message/charset"
 
 	"github.com/yaklabco/chainmail/internal/auth"
-	imap "github.com/yaklabco/chainmail/internal/goimap"
-	"github.com/yaklabco/chainmail/internal/goimap/imapclient"
+	"github.com/yaklabco/chainmail/internal/imap"
+	"github.com/yaklabco/chainmail/internal/imap/imapclient"
 	"github.com/yaklabco/chainmail/internal/provider"
 )
 
@@ -142,7 +142,7 @@ func login(c *imapclient.Client, creds auth.Credentials) error {
 }
 
 // responseCodeWebAlert is Gmail's code for a login that needs the user to
-// sign in on the web first. go-imap has no constant for it.
+// sign in on the web first. internal/imap has no constant for it.
 const responseCodeWebAlert imap.ResponseCode = "WEBALERT"
 
 // loginError sorts a failed LOGIN or AUTHENTICATE into a credential

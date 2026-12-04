@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	imap "github.com/yaklabco/chainmail/internal/goimap"
+	"github.com/yaklabco/chainmail/internal/imap"
 	"github.com/yaklabco/chainmail/internal/mailstore"
 	"github.com/yaklabco/chainmail/internal/mailstore/storetest"
 	"github.com/yaklabco/chainmail/internal/provider"
