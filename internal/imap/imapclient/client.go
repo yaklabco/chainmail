@@ -1,5 +1,5 @@
 // Package imapclient is chainmail's IMAP client. It speaks IMAP4rev1 and
-// IMAP4rev2, with extensions such as IDLE, ACL, QUOTA, METADATA and
+// IMAP4rev2, with extensions such as IDLE, QUOTA, METADATA and
 // Gmail's X-GM attributes.
 //
 // # Charset decoding
@@ -1003,16 +1003,6 @@ func (c *Client) readResponseData(typ string) error {
 			return c.dec.Err()
 		}
 		return c.handleQuotaRoot()
-	case "MYRIGHTS":
-		if !c.dec.ExpectSP() {
-			return c.dec.Err()
-		}
-		return c.handleMyRights()
-	case "ACL":
-		if !c.dec.ExpectSP() {
-			return c.dec.Err()
-		}
-		return c.handleGetACL()
 	default:
 		return fmt.Errorf("unsupported response type %q", typ)
 	}
