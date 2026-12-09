@@ -304,7 +304,7 @@ func (s *Store) borrowAs(ctx context.Context, folder string, writable, backgroun
 		switch {
 		case errors.Is(err, errPoolClosed):
 			return nil, fmt.Errorf("%w: %w", mailstore.ErrUnavailable, err)
-		case background && errors.Is(err, mailstore.ErrConnLimit):
+		case background && (errors.Is(err, mailstore.ErrConnLimit) || errors.Is(err, auth.ErrSessionLimit)):
 			return nil, mailstore.ErrBusy
 		}
 		return nil, err
@@ -333,17 +333,21 @@ func (s *Store) release(c *conn) {
 
 // dial opens a pooled connection. A refusal for being over the server's
 // connection limit shrinks the pool and tells OnConnLimit. A refusal only
-// inferred to be the session limit (auth.ErrSessionLimit) shrinks the pool
-// too, so it stops dialing past the server's cap, but tells no one: the
-// smaller pool lasts until the store is rebuilt, and no limit is recorded.
+// inferred to be the session limit (auth.ErrSessionLimit) caps the pool at
+// what it holds (pool.softCap), so it stops dialing past the server's
+// table, but tells no one and records nothing: the cap rises again as
+// logins get in.
 func (s *Store) dial(ctx context.Context) (*conn, error) {
 	c, err := s.connect(ctx)
 	switch {
 	case errors.Is(err, mailstore.ErrConnLimit):
 		s.connLimited(s.pool.shrink())
 	case errors.Is(err, auth.ErrSessionLimit):
-		n := s.pool.shrink()
-		s.opts.Logger.Info("server refused a login while other sessions are open; pool shrunk until the store is rebuilt", "account", s.acct.Name, "pool", n)
+		n, retire := s.pool.softCap(false)
+		for _, r := range retire {
+			s.pool.logout(r)
+		}
+		s.opts.Logger.Info("server refused a login while other sessions are open; pool capped at what it holds", "account", s.acct.Name, "pool", n)
 	}
 	return c, err
 }
@@ -402,6 +406,7 @@ func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.Unilater
 	switch {
 	case err == nil:
 		sess.release = s.creds.Accepted(s.acct.Name, creds)
+		s.pool.loginSucceeded()
 		return newConn(sess, s.opts.CommandTimeout, s.opts.Now), nil
 	case errors.Is(err, auth.ErrRejected):
 		return nil, s.refused(creds, err)

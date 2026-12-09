@@ -32,8 +32,9 @@ const (
 	// Credentials are missing or were rejected. auth_detail says what to run.
 	AuthState_AUTH_STATE_REQUIRED AuthState = 2
 	// The server refused credentials that logged in before. chainmail tries
-	// them once more at auth_retry_at, and parks the account if refusals go
-	// on. Calls meanwhile fail with SERVER_UNAVAILABLE. Nothing needs doing.
+	// them once more at auth_retry_at, or at the next login when that is
+	// unset, and parks the account if refusals go on. Calls meanwhile fail
+	// with SERVER_UNAVAILABLE. Nothing needs doing.
 	AuthState_AUTH_STATE_RETRYING AuthState = 3
 )
 
@@ -96,7 +97,8 @@ type Account struct {
 	// the account's own policy tables. Never the send allowlist.
 	Capabilities *AccountCapabilities `protobuf:"bytes,7,opt,name=capabilities,proto3" json:"capabilities,omitempty"`
 	// The earliest chainmail logs in again, when auth_state is
-	// AUTH_STATE_RETRYING.
+	// AUTH_STATE_RETRYING. Unset while retrying means the next login, such
+	// as the next send, may try at once.
 	AuthRetryAt   *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=auth_retry_at,json=authRetryAt,proto3" json:"auth_retry_at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

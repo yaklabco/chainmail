@@ -68,9 +68,10 @@ type SecretStore interface {
 type State struct {
 	Required bool
 	// Retrying is set while a secret that logged in before is being
-	// tried again after the server refused it. RetryAt is the earliest
-	// the next login may go out, or zero when it already may: the next
-	// login, such as the next send, tries again. It is never in the past.
+	// tried again after the server refused it, over IMAP or SMTP or both.
+	// RetryAt is the earliest a retrying protocol may log in again, or
+	// zero when one already may: its next login, such as the next send,
+	// tries again. It is never in the past.
 	Retrying bool
 	RetryAt  time.Time
 	// Detail says why, and what to run, when Required or Retrying is set.

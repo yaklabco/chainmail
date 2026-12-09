@@ -40,8 +40,17 @@ type pool[C pooled] struct {
 	dial func(context.Context) (C, error)
 	opts poolOptions
 
-	mu   sync.Mutex
-	max  int
+	mu  sync.Mutex
+	max int
+	// soft, when above zero, caps the pool below max: the server refused
+	// a login while the pool held soft connections, a limit inferred from
+	// the account's open sessions rather than stated by the server
+	// (auth.ErrSessionLimit). It never changes max, from which stated
+	// limits are recorded. Each login that gets in raises it by one, and
+	// it lapses once it reaches max, so the pool grows back as seats free
+	// up, but only as fast as logins succeed: a table that stays full sees
+	// no more refused dials from the pool.
+	soft int
 	open int // connections dialing, borrowed or idle
 	// closing are connections taken off open that are still logging out.
 	// They no longer count against max, but the server still holds their
@@ -115,7 +124,7 @@ func (p *pool[C]) take(ctx context.Context, folder string, writable, background 
 				}
 				return e.c, nil
 			}
-			if p.open < p.max {
+			if p.open < p.capLocked() {
 				p.open++
 				p.peak = max(p.peak, p.slotsLocked())
 				p.mu.Unlock()
@@ -177,7 +186,7 @@ func (p *pool[C]) put(c C) {
 		return
 	}
 	p.mu.Lock()
-	if p.closed || p.open > p.max {
+	if p.closed || p.open > p.capLocked() {
 		p.startLogoutLocked()
 		p.mu.Unlock()
 		p.logout(c) // the pool closed or shrank
@@ -219,6 +228,55 @@ func (p *pool[C]) shrink() int {
 		p.max--
 	}
 	return p.max
+}
+
+// capLocked is how many connections the pool may hold: max, or the soft
+// cap below it. p.mu must be held.
+func (p *pool[C]) capLocked() int {
+	if p.soft > 0 {
+		return min(p.max, p.soft)
+	}
+	return p.max
+}
+
+// softCap caps the pool at the connections it holds besides the one whose
+// dial was refused (inferred), or at what it holds after making room for a
+// connection dialed outside it (outside), never below one, and takes idle
+// connections off the pool down to the cap, for the caller to log out, as
+// yieldSlot does. It never changes max.
+func (p *pool[C]) softCap(outside bool) (n int, retire []C) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if outside && p.open == 0 {
+		return p.capLocked(), nil // nothing of the pool's to give up
+	}
+	// For a pooled dial, open still counts the dial that was refused; for
+	// an outside one, the pool gives up one of its own.
+	p.soft = min(p.max, max(1, p.open-1))
+	for p.open > p.soft && len(p.idle) > 0 {
+		e := p.idle[0] // the oldest
+		p.idle = p.idle[1:]
+		if !e.timer.Stop() {
+			continue // the idle timer fired and expire owns this connection now
+		}
+		p.startLogoutLocked()
+		retire = append(retire, e.c)
+	}
+	return p.soft, retire
+}
+
+// loginSucceeded raises a soft cap by one, after a login of the account
+// got in, so a seat freed is a seat the pool may use, and lifts it once it
+// reaches max.
+func (p *pool[C]) loginSucceeded() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.soft == 0 {
+		return
+	}
+	if p.soft++; p.soft >= p.max {
+		p.soft = 0
+	}
 }
 
 // yieldSlot makes room for a connection dialed outside the pool that the
@@ -325,7 +383,7 @@ func (p *pool[C]) loggedOut() {
 func (p *pool[C]) size() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.max
+	return p.capLocked()
 }
 
 // close logs out every idle connection in parallel and refuses new borrows.

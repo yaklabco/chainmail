@@ -255,8 +255,9 @@ func TestStoreProbeAtTheSessionCapIsALimit(t *testing.T) {
 }
 
 // TestStorePoolGrowthAtTheSessionCapShrinksThePoolInMemory checks that a
-// refusal only inferred to be the session cap shrinks the pool, so it
-// stops dialing past the table, without being a stated connection limit.
+// refusal only inferred to be the session cap caps the pool at what it
+// holds, so it stops dialing past the table, without being a stated
+// connection limit.
 func TestStorePoolGrowthAtTheSessionCapShrinksThePoolInMemory(t *testing.T) {
 	t.Parallel()
 	ca := tlstest.New(t)
@@ -279,8 +280,8 @@ func TestStorePoolGrowthAtTheSessionCapShrinksThePoolInMemory(t *testing.T) {
 	for _, c := range held {
 		mg.s.release(c)
 	}
-	if n := mg.s.PoolSize(); n != 3 {
-		t.Errorf("pool size = %d, want 3 after one inferred limit", n)
+	if n := mg.s.PoolSize(); n != 2 {
+		t.Errorf("pool size = %d, want 2, what the pool held when the table refused it", n)
 	}
 	if st := mg.state(t); st.Required || st.Retrying {
 		t.Errorf("State = %+v, want ok", st)
@@ -331,11 +332,11 @@ func TestStoreConcurrentCallersSendOneRetry(t *testing.T) {
 }
 
 // TestStoreAtAFullSessionTableDoesNotParkAWorkingPassword covers a server
-// whose session table is full of the account's own sessions, such as when
-// other mail clients take seats the stored cap left room for: the pool
-// keeps trying to grow, and every dial past the table is refused with a
-// bare NO. The pool must stop dialing past it, and the password, which
-// works, must never park, however long the load lasts.
+// whose session table is full, with the account's own sessions and other
+// mail clients' seats, so the pool, three over what fits, keeps trying to
+// grow and every dial past the table is refused with a bare NO. The pool
+// must stop dialing past it, and the password, which works, must never
+// park, however long the load lasts.
 func TestStoreAtAFullSessionTableDoesNotParkAWorkingPassword(t *testing.T) {
 	t.Parallel()
 	var logins atomic.Int32
@@ -343,7 +344,7 @@ func TestStoreAtAFullSessionTableDoesNotParkAWorkingPassword(t *testing.T) {
 	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
 		Username: "host@example.test", Password: "pw", MaxConns: 2, LimitError: bareNO, Logins: &logins,
 	})
-	mg := newManaged(t, ca, ep, "pw", Options{PoolSize: 4})
+	mg := newManaged(t, ca, ep, "pw", Options{PoolSize: 5})
 	var held []*conn
 	for range 2 {
 		c, err := mg.s.borrow(t.Context(), "", false)
@@ -361,20 +362,111 @@ func TestStoreAtAFullSessionTableDoesNotParkAWorkingPassword(t *testing.T) {
 	for range 24 * 60 {
 		if c, err := mg.s.borrowAs(t.Context(), "", false, true); err == nil {
 			mg.s.release(c)
+		} else if !errors.Is(err, mailstore.ErrBusy) {
+			t.Fatalf("background borrow = %v, want ErrBusy", err)
 		}
 		mg.clock.advance(time.Minute)
 	}
-	if st := mg.state(t); st.Required {
-		t.Fatalf("State = %+v, want not parked: the password works", st)
+	if st := mg.state(t); st.Required || st.Retrying {
+		t.Fatalf("State = %+v, want ok: the password works", st)
 	}
-	if n := logins.Load() - 2; n > maxInferredRefusals {
-		t.Errorf("refused logins = %d, want at most %d: the pool stops dialing past the table", n, maxInferredRefusals)
+	if n := logins.Load() - 2; n != 1 {
+		t.Errorf("refused logins = %d, want 1: the pool stops dialing past the table", n)
 	}
 	if n := mg.s.PoolSize(); n != 2 {
 		t.Errorf("pool size = %d, want 2, the table's size", n)
 	}
 }
 
-// maxInferredRefusals is how many refusals the full-table test allows:
-// one per pool slot above the table.
-const maxInferredRefusals = 2
+// TestStoreWatchAtAFullSessionTableMakesRoom covers a watch reconnecting
+// to a table full of the pool's own sessions: its refusal is only inferred
+// to be the limit, so the pool gives up a seat without recording a limit,
+// the watch gets in once the pool's connection comes back, and nothing
+// parks, however often the watch reconnects over a day.
+func TestStoreWatchAtAFullSessionTableMakesRoom(t *testing.T) {
+	t.Parallel()
+	ca := tlstest.New(t)
+	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
+		Username: "host@example.test", Password: "pw", MaxConns: 2, LimitError: bareNO,
+	})
+	limited := 0
+	mg := newManaged(t, ca, ep, "pw", Options{PoolSize: 4, OnConnLimit: func(int) { limited++ }})
+	var held []*conn
+	for range 2 {
+		c, err := mg.s.borrow(t.Context(), "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	_, err := mg.s.OpenWatch(t.Context(), "INBOX")
+	if !errors.Is(err, auth.ErrSessionLimit) || errors.Is(err, auth.ErrRejected) {
+		t.Fatalf("OpenWatch at a full table = %v, want an inferred session limit", err)
+	}
+	// The pool's calls finish; one of its connections is over the cap
+	// now, and logs out as it comes back.
+	for _, c := range held {
+		mg.s.release(c)
+	}
+	for range 24 * 60 {
+		w, err := mg.s.OpenWatch(t.Context(), "INBOX")
+		if err != nil {
+			t.Fatalf("OpenWatch after the pool made room = %v", err)
+		}
+		_ = w.Close()
+		mg.clock.advance(time.Minute)
+	}
+	if st := mg.state(t); st.Required || st.Retrying {
+		t.Errorf("State = %+v, want ok", st)
+	}
+	if limited != 0 {
+		t.Errorf("OnConnLimit ran %d times, want 0: an inferred limit is not recorded", limited)
+	}
+}
+
+// TestPoolSoftCapLeavesTheStatedCapAndRecovers checks that a soft cap
+// never changes the cap stated limits are recorded from, and that logins
+// that get in raise it until it lapses.
+func TestPoolSoftCapLeavesTheStatedCapAndRecovers(t *testing.T) {
+	t.Parallel()
+	p := newTestPool(5, &fakeDialer{}, &testClock{}, time.Minute)
+	var held []*fakeConn
+	for range 3 {
+		c, err := p.get(t.Context(), "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	// A fourth dial was refused: open counts it while the pool caps.
+	p.mu.Lock()
+	p.open++
+	p.mu.Unlock()
+	if n, _ := p.softCap(false); n != 3 {
+		t.Fatalf("soft cap = %d, want 3, what the pool held", n)
+	}
+	p.mu.Lock()
+	p.open--
+	p.mu.Unlock()
+	if n := p.size(); n != 3 {
+		t.Errorf("size = %d, want 3", n)
+	}
+	// A stated limit met later is recorded from the stated cap, not the
+	// soft one.
+	if n := p.shrink(); n != 4 {
+		t.Errorf("shrink = %d, want 4: the stated cap was 5", n)
+	}
+	p.loginSucceeded()
+	if n := p.size(); n != 4 {
+		t.Errorf("size after a login got in = %d, want 4: the soft cap reached the stated one and lapsed", n)
+	}
+	p.mu.Lock()
+	soft := p.soft
+	p.mu.Unlock()
+	if soft != 0 {
+		t.Errorf("soft cap = %d, want lifted", soft)
+	}
+	for _, c := range held {
+		p.put(c)
+	}
+}

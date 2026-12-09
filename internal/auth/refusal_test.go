@@ -833,3 +833,45 @@ func TestSMTPRefusalWithAnOpenIMAPSessionOfTheSecretRetries(t *testing.T) {
 	f.m.SecretChanged(auth.PasswordSecret("host"))
 	requireRetrying(t, f.m.RejectedSMTP("host", f.smtpCredentials(t, "host")), f.clock.Now().Add(2*time.Minute))
 }
+
+// TestCalendarRetryErrorNeverShowsAPastTime covers an IMAP retry window
+// that has opened while no IMAP login has come along yet: a calendar
+// request is still held, and its error names now, not a past time.
+func TestCalendarRetryErrorNeverShowsAPastTime(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "pw")
+	requireRetrying(t, f.m.Rejected("host", f.proven(t, "host")), f.clock.Now().Add(2*time.Minute))
+	f.clock.Advance(5 * time.Minute)
+	c, err := f.m.HTTPClient("host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.Get("http://127.0.0.1:1/")
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	var retry *auth.RetryError
+	if !errors.As(err, &retry) || retry.At.Before(f.clock.Now()) {
+		t.Errorf("calendar request = %v, want a RetryError no earlier than now", err)
+	}
+}
+
+// TestStateRetryAtIsZeroWhenAProtocolMayAlreadyRetry covers IMAP's window
+// open and SMTP's still ahead: a login may go out now, so RetryAt is unset.
+func TestStateRetryAtIsZeroWhenAProtocolMayAlreadyRetry(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "pw")
+	requireRetrying(t, f.m.Rejected("host", f.proven(t, "host")), f.clock.Now().Add(2*time.Minute))
+	f.clock.Advance(time.Minute)
+	requireRetrying(t, f.m.RejectedSMTP("host", f.smtpCredentials(t, "host")), f.clock.Now().Add(2*time.Minute))
+	f.clock.Advance(90 * time.Second) // IMAP's window is open, SMTP's is not
+	st, err := f.m.State("host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Retrying || !st.RetryAt.IsZero() || !strings.Contains(st.Detail, "IMAP tries again at its next login") || !strings.Contains(st.Detail, "SMTP next attempt at") {
+		t.Errorf("State = %+v, want retrying, no time, and a detail for each protocol", st)
+	}
+}

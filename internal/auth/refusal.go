@@ -134,9 +134,8 @@ func (rs *retryState) retrying() bool { return rs.step > 0 }
 
 // retryReport says which protocols are retrying, for State.
 type retryReport struct {
-	// at is the earliest future time a retrying protocol may log in
-	// again, zero when every retrying protocol may already: its next
-	// login, such as the next send, tries again.
+	// at is the earliest a retrying protocol may log in again, zero when
+	// one already may: its next login, such as the next send, tries again.
 	at     time.Time
 	detail string
 }
@@ -145,6 +144,7 @@ type retryReport struct {
 func (st *loginState) report(now time.Time) (retryReport, bool) {
 	var r retryReport
 	var parts []string
+	open := false
 	for i := range st.retry {
 		rs := &st.retry[i]
 		if !rs.retrying() {
@@ -159,9 +159,13 @@ func (st *loginState) report(now time.Time) (retryReport, bool) {
 			continue
 		}
 		parts = append(parts, name+" tries again at its next login")
+		open = true
 	}
 	if len(parts) == 0 {
 		return retryReport{}, false
+	}
+	if open {
+		r.at = time.Time{}
 	}
 	r.detail = "the server refused a login that worked before; " + strings.Join(parts, "; ")
 	return r, true
@@ -259,7 +263,8 @@ func (m *Manager) tryAdmit(ctx context.Context, account string, proto Protocol) 
 	adm := admission{proto: proto, gen: m.accountGen[account]}
 	if proto == ProtocolHTTP {
 		if rs := &st.retry[ProtocolIMAP]; rs.retrying() {
-			return admission{}, nil, &RetryError{Account: account, At: rs.retryAt}
+			// IMAP's window may be open already, waiting for its login.
+			return admission{}, nil, &RetryError{Account: account, At: maxTime(rs.retryAt, m.now())}
 		}
 		return adm, nil, nil
 	}
@@ -502,4 +507,11 @@ func (m *Manager) Exclusive(ctx context.Context, account string) (context.Contex
 		close(ex.done)
 	}
 	return context.WithValue(ctx, exclusiveKey{}, ex), end, nil
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yaklabco/chainmail/internal/auth"
 	"github.com/yaklabco/chainmail/internal/imap"
 	"github.com/yaklabco/chainmail/internal/imap/imapclient"
 	"github.com/yaklabco/chainmail/internal/mailstore"
@@ -35,8 +36,15 @@ func (s *Store) OpenWatch(ctx context.Context, folder string) (mailstore.WatchCo
 	c, err := s.connectWith(ctx, w.handler())
 	if err != nil {
 		s.pool.releaseOutside()
-		if errors.Is(err, mailstore.ErrConnLimit) {
+		switch {
+		case errors.Is(err, mailstore.ErrConnLimit):
 			s.makeRoomForWatch()
+		case errors.Is(err, auth.ErrSessionLimit):
+			// Only inferred: make room, but record nothing.
+			_, retire := s.pool.softCap(true)
+			for _, r := range retire {
+				s.pool.logout(r)
+			}
 		}
 		return nil, s.watchError(err)
 	}
