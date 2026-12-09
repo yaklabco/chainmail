@@ -337,6 +337,36 @@ func TestStoreConcurrentCallersSendOneRetry(t *testing.T) {
 	}
 }
 
+// busyDay runs a day of steady load on mg's store at a full table: each
+// minute the two working connections in held come back and are borrowed
+// again, as calls finish and start, and background work wants a third.
+func busyDay(t *testing.T, mg managed, held []*conn) {
+	t.Helper()
+	for range 24 * 60 {
+		for i, c := range held {
+			mg.s.release(c)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			next, err := mg.s.borrow(ctx, "", false)
+			cancel()
+			if err != nil {
+				t.Fatalf("borrowing a working connection back = %v", err)
+			}
+			held[i] = next
+		}
+		if c, err := mg.s.borrowAs(t.Context(), "", false, true); err == nil {
+			mg.s.release(c)
+		} else if !errors.Is(err, mailstore.ErrBusy) {
+			t.Fatalf("background borrow = %v, want ErrBusy", err)
+		}
+		mg.clock.advance(time.Minute)
+	}
+}
+
+// loginsInABusyDay bounds the logins of busyDay at a full table: a check
+// of the password on a freed seat each 30 minutes, which gets in, and the
+// refused growth probes, which back off.
+const loginsInABusyDay = 2*24 + refusalsInADay + 2
+
 // TestStoreAtAFullSessionTableDoesNotParkAWorkingPassword covers a server
 // whose session table is full, with the account's own sessions and other
 // mail clients' seats, so the pool, three over what fits, keeps trying to
@@ -364,23 +394,12 @@ func TestStoreAtAFullSessionTableDoesNotParkAWorkingPassword(t *testing.T) {
 			mg.s.release(c)
 		}
 	})
-	// Background work wants a third connection every minute for a day.
-	for range 24 * 60 {
-		if c, err := mg.s.borrowAs(t.Context(), "", false, true); err == nil {
-			mg.s.release(c)
-		} else if !errors.Is(err, mailstore.ErrBusy) {
-			t.Fatalf("background borrow = %v, want ErrBusy", err)
-		}
-		mg.clock.advance(time.Minute)
-	}
+	busyDay(t, mg, held)
 	if st := mg.state(t); st.Required || st.Retrying {
 		t.Fatalf("State = %+v, want ok: the password works", st)
 	}
-	if n := logins.Load() - 2; n > refusalsInADay {
-		t.Errorf("refused logins = %d, want at most %d: the pool stops dialing past the table, but for backed-off probes", n, refusalsInADay)
-	}
-	if n := mg.s.PoolSize(); n != 2 {
-		t.Errorf("pool size = %d, want 2, the table's size", n)
+	if n := logins.Load() - 2; n > loginsInABusyDay {
+		t.Errorf("logins = %d, want at most %d: the pool stops dialing past the table, but for checks and backed-off probes", n, loginsInABusyDay)
 	}
 }
 
@@ -548,19 +567,14 @@ func TestStoreBurstAtAFullSessionTableSendsOneLogin(t *testing.T) {
 	if n := logins.Load() - 2; n != 1 {
 		t.Errorf("logins the burst sent = %d, want 1", n)
 	}
-	// Background work wants a connection every minute for a day. The soft
-	// cap lapses on the store's clock, the test's.
-	for range 24 * 60 {
-		if c, err := mg.s.borrowAs(t.Context(), "", false, true); err == nil {
-			mg.s.release(c)
-		}
-		mg.clock.advance(time.Minute)
-	}
+	// A busy day follows. The soft cap lapses on the store's clock, the
+	// test's.
+	busyDay(t, mg, held)
 	if st := mg.state(t); st.Required || st.Retrying {
 		t.Fatalf("State = %+v, want ok: the password works", st)
 	}
-	if n := logins.Load() - 2; n > refusalsInADay {
-		t.Errorf("refused logins over the day = %d, want at most %d", n, refusalsInADay)
+	if n := logins.Load() - 2; n > loginsInABusyDay+1 {
+		t.Errorf("logins over the day = %d, want at most %d", n, loginsInABusyDay+1)
 	}
 }
 
@@ -715,5 +729,133 @@ func TestPoolRefusedProbesBackOff(t *testing.T) {
 	p.mu.Unlock()
 	if on || lapsed || p.probeDial() {
 		t.Errorf("after a probe got in: soft cap on %t, lapsed %t, want both off", on, lapsed)
+	}
+}
+
+// TestStoreRevokedPasswordUnderAWarmPooledSessionParks covers a password
+// changed on the server while a pooled session that logged in with it
+// stays warm, as steady work keeps it: the server keeps that session and
+// refuses every new login with a bare NO. The pool must not read those
+// refusals as its own full table for ever: the account parks, after a
+// bounded number of refused logins.
+func TestStoreRevokedPasswordUnderAWarmPooledSessionParks(t *testing.T) {
+	t.Parallel()
+	var (
+		logins  atomic.Int32
+		revoked atomic.Bool
+	)
+	ca := tlstest.New(t)
+	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
+		Username: "host@example.test", Password: "pw", Logins: &logins,
+		Refuse: func() error {
+			if revoked.Load() {
+				return bareNO
+			}
+			return nil
+		},
+	})
+	mg := newManaged(t, ca, ep, "pw", Options{PoolSize: 5})
+	held, err := mg.s.borrow(t.Context(), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked.Store(true)
+	before := logins.Load()
+	parkedAfter := time.Duration(0)
+	for minute := range 7 * 24 * 60 {
+		if held != nil {
+			mg.s.release(held)
+			held = nil
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		if c, err := mg.s.borrow(ctx, "", false); err == nil {
+			held = c
+		}
+		cancel()
+		if c, err := mg.s.borrowAs(t.Context(), "", false, true); err == nil {
+			mg.s.release(c)
+		}
+		if st := mg.state(t); st.Required {
+			parkedAfter = time.Duration(minute) * time.Minute
+			break
+		}
+		mg.clock.advance(time.Minute)
+	}
+	if held != nil {
+		mg.s.release(held)
+	}
+	refused := logins.Load() - before
+	if parkedAfter == 0 {
+		t.Fatalf("never parked in a week, after %d refused logins", refused)
+	}
+	if refused > 12 {
+		t.Errorf("refused logins before parking = %d, want at most 12", refused)
+	}
+	if parkedAfter > 6*time.Hour {
+		t.Errorf("parked after %v, want within 6h", parkedAfter)
+	}
+}
+
+// TestStoreWithNoSeatFailsFast covers a table full of the account's
+// watches: the pool held nothing when its dial was refused, so a call
+// that needs a connection fails at once rather than wait out its time.
+func TestStoreWithNoSeatFailsFast(t *testing.T) {
+	t.Parallel()
+	ca := tlstest.New(t)
+	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
+		Username: "host@example.test", Password: "pw", MaxConns: 1, LimitError: bareNO,
+	})
+	mg := newManaged(t, ca, ep, "pw", Options{PoolSize: 4})
+	w, err := mg.s.OpenWatch(t.Context(), "INBOX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	if _, err := mg.s.ListFolders(t.Context()); !errors.Is(err, auth.ErrSessionLimit) {
+		t.Fatalf("ListFolders at a table of watches = %v, want an inferred session limit", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err = mg.s.ListFolders(ctx)
+	if !errors.Is(err, mailstore.ErrUnavailable) || !errors.Is(err, auth.ErrSessionLimit) {
+		t.Errorf("ListFolders with no seat = %v, want unavailable for the session limit", err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("ListFolders with no seat took %v, want it at once", d)
+	}
+}
+
+// TestPoolForgetsProbingOnceEmpty checks that a pool that holds nothing
+// any more drops its lapsed cap and refused probes, so a later refusal
+// starts afresh rather than with a long lapse.
+func TestPoolForgetsProbingOnceEmpty(t *testing.T) {
+	t.Parallel()
+	clock := &testClock{t: time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)}
+	p := newTestPool(5, &fakeDialer{}, clock, time.Hour)
+	c, err := p.get(t.Context(), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	p.open++
+	p.dialing++
+	p.mu.Unlock()
+	p.softCap(false, true)
+	p.mu.Lock()
+	p.open--
+	p.dialing--
+	p.mu.Unlock()
+	clock.advance(maxSoftLapse)
+	p.discard(c)
+	if n := p.size(); n != 5 {
+		t.Fatalf("size = %d, want 5", n)
+	}
+	p.mu.Lock()
+	lapsed, refused := p.lapsed, p.refusedProbes
+	d := p.lapseLocked()
+	p.mu.Unlock()
+	if lapsed || refused != 0 || d != softLapse {
+		t.Errorf("lapsed %t, refused probes %d, next lapse %v, want none and %v", lapsed, refused, d, softLapse)
 	}
 }

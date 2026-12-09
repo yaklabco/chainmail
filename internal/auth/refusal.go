@@ -114,6 +114,8 @@ func (e *RetryError) Unwrap() []error {
 type loginState struct {
 	// proven is set once an IMAP or SMTP login with the secret got in.
 	proven bool
+	// verified is when an IMAP login with the secret last got in.
+	verified time.Time
 	// retry holds each reporting protocol's retry state.
 	retry [numProtocols]retryState
 }
@@ -346,6 +348,9 @@ func (m *Manager) Accepted(account string, creds Credentials) (release func()) {
 			m.logger.Info("login works again", "account", account, "protocol", creds.proto.String(), "refusals", rs.refusals, "windows", rs.windows)
 		}
 		st.proven = true
+		if creds.proto == ProtocolIMAP {
+			st.verified = m.now()
+		}
 		// The attempt moves on, so a refusal of a login that went out
 		// before this one got in is not counted.
 		*rs = retryState{attempt: rs.attempt + 1}
@@ -395,18 +400,39 @@ func (m *Manager) Rejected(account string, creds Credentials) error {
 // ErrSessionLimit and counts nowhere, neither towards the limit streak nor
 // a retry. With no such session open, it is Rejected. The pool backs its
 // probes off (pool.lapseLocked), so they stay few.
+//
+// It trusts the table only while the secret is shown to work: an IMAP
+// login with it got in within probeTrust, as the pool's checks on a seat
+// it freed keep showing (RejectedSeatFree). While IMAP is retrying, or
+// once no login has got in for that long, a probe's refusal is Rejected,
+// so a password changed under long-lived sessions is still bounded.
 func (m *Manager) RejectedProbe(account string, creds Credentials) error {
 	fp := m.fingerprintOf(creds)
 	m.mu.Lock()
+	trusted := false
+	if st, ok := m.logins[account]; ok && m.accountGen[account] == creds.gen && m.live[account][fp] > 0 {
+		trusted = !st.retry[ProtocolIMAP].retrying() && !st.verified.IsZero() && m.now().Sub(st.verified) < probeTrust
+	}
 	live := m.live[account][fp]
-	current := m.accountGen[account] == creds.gen
 	m.mu.Unlock()
-	if current && live > 0 {
+	if trusted {
 		m.logger.Info("growth probe refused while sessions with the same credentials are open; reading it as the session table",
 			"account", account, "open", live)
 		return ErrSessionLimit
 	}
 	return m.Rejected(account, creds)
+}
+
+// probeTrust is how long after an IMAP login got in RejectedProbe reads a
+// growth probe's refusal as the session table.
+const probeTrust = time.Hour
+
+// RejectedSeatFree is Rejected for an IMAP login into a seat the pool had
+// just freed by logging out one of its own connections: the table had
+// room for it, so its refusal is never read as a session limit, and
+// counts as one that met no open session.
+func (m *Manager) RejectedSeatFree(account string, creds Credentials) error {
+	return m.rejectedAs(account, creds, ProtocolIMAP, true)
 }
 
 // RejectedSMTP is Rejected for a refusal of SMTP AUTH, of creds
@@ -419,6 +445,12 @@ func (m *Manager) RejectedSMTP(account string, creds Credentials) error {
 
 // rejected is Rejected for a refusal over proto.
 func (m *Manager) rejected(account string, creds Credentials, proto Protocol) error {
+	return m.rejectedAs(account, creds, proto, false)
+}
+
+// rejectedAs is rejected, for a login into a seat known to be free when
+// seatFree is set.
+func (m *Manager) rejectedAs(account string, creds Credentials, proto Protocol, seatFree bool) error {
 	acct, err := m.cfg.Account(account)
 	if err != nil {
 		return &RejectedError{Err: err}
@@ -442,7 +474,7 @@ func (m *Manager) rejected(account string, creds Credentials, proto Protocol) er
 	// IMAP server's session limit.
 	open := m.live[account][fp]
 	live := 0
-	if proto == ProtocolIMAP {
+	if proto == ProtocolIMAP && !seatFree {
 		live = open
 	}
 	switch {

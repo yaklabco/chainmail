@@ -679,6 +679,8 @@ func (fixedCredentials) Rejected(string, auth.Credentials) error { return auth.E
 
 func (fixedCredentials) RejectedProbe(string, auth.Credentials) error { return auth.ErrRejected }
 
+func (fixedCredentials) RejectedSeatFree(string, auth.Credentials) error { return auth.ErrRejected }
+
 // TestSMTPAuthRejectionAndHolds runs a send whose SMTP server refuses the
 // account's credentials while its IMAP server takes them, through the real
 // dial, auth manager and IMAP store. The build waits until the dial has

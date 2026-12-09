@@ -37,9 +37,12 @@ type Credentialer interface {
 	Rejected(account string, creds auth.Credentials) error
 	// RejectedProbe is Rejected for a pooled dial that only grew past a
 	// session table the pool met before (pool.probeDial): while sessions
-	// of the secret are open, its refusal is the table, and is counted
-	// nowhere.
+	// of the secret are open and one got in lately, its refusal is the
+	// table, and is counted nowhere.
 	RejectedProbe(account string, creds auth.Credentials) error
+	// RejectedSeatFree is Rejected for a pooled dial into a seat the pool
+	// had just freed (pool.takeFreedSeat): never a session limit.
+	RejectedSeatFree(account string, creds auth.Credentials) error
 }
 
 // Options tune a Store. The zero value gives the spec's values.
@@ -348,16 +351,19 @@ func (s *Store) dial(ctx context.Context) (*conn, error) {
 		n      int
 		retire []*conn
 		probe  bool
+		freed  bool
 	)
 	c, err := s.connectWith(ctx, nil, &seatHooks{
 		room: func() bool {
 			if !s.pool.roomForDial() {
 				return false
 			}
-			probe = s.pool.probeDial()
+			freed = s.pool.takeFreedSeat()
+			probe = !freed && s.pool.probeDial()
 			return true
 		},
 		probe:  func() bool { return probe },
+		freed:  func() bool { return freed },
 		capped: func() { n, retire = s.pool.softCap(false, probe) },
 	})
 	switch {
@@ -378,13 +384,21 @@ func (s *Store) dial(ctx context.Context) (*conn, error) {
 // other dial of the store logs in between: room runs once the gate is
 // held, and a false answer ends the dial with errNoSeat before the
 // credentials are asked for; probe says the dial is a growth probe, whose
-// refusal goes to RejectedProbe; capped runs, still under the gate, when
-// the server's refusal is read as its session limit (auth.ErrSessionLimit).
+// refusal goes to RejectedProbe; freed says it goes into a seat the pool
+// freed, whose refusal goes to RejectedSeatFree; capped runs, still under
+// the gate, when the server's refusal is read as its session limit
+// (auth.ErrSessionLimit).
 type seatHooks struct {
 	room   func() bool
 	probe  func() bool
+	freed  func() bool
 	capped func()
 }
+
+// errTableFull is a foreground call the pool cannot serve: it holds no
+// connection, and an inferred session limit allows it none until the cap
+// lapses. It matches auth.ErrSessionLimit and mailstore.ErrUnavailable.
+var errTableFull = fmt.Errorf("%w: %w: the server's session table is full of the account's other sessions", mailstore.ErrUnavailable, auth.ErrSessionLimit)
 
 // connLimited logs that the server refused a connection for being over
 // its limit and the pool's cap is now n, and tells OnConnLimit.
@@ -451,7 +465,14 @@ func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.Unilater
 		sess.release = s.creds.Accepted(s.acct.Name, creds)
 		return newConn(sess, s.opts.CommandTimeout, s.opts.Now), nil
 	case errors.Is(err, auth.ErrRejected):
-		err := s.refused(creds, err, seat != nil && seat.probe != nil && seat.probe())
+		kind := refusalPlain
+		switch {
+		case seat != nil && seat.freed != nil && seat.freed():
+			kind = refusalSeatFree
+		case seat != nil && seat.probe != nil && seat.probe():
+			kind = refusalProbe
+		}
+		err := s.refused(creds, err, kind)
 		if seat != nil && seat.capped != nil && errors.Is(err, auth.ErrSessionLimit) {
 			seat.capped()
 		}
@@ -492,15 +513,28 @@ func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.Unilater
 // account's other sessions, so it is not mailstore.ErrConnLimit and no
 // limit is recorded for it (dial).
 //
-// probe says the dial was a growth probe, whose refusal RejectedProbe
-// weighs instead.
-func (s *Store) refused(creds auth.Credentials, err error, probe bool) error {
+// kind says what dial was refused: a growth probe's refusal goes to
+// RejectedProbe, and one into a seat the pool freed to RejectedSeatFree.
+func (s *Store) refused(creds auth.Credentials, err error, kind refusalKind) error {
 	verdict := s.creds.Rejected
-	if probe {
+	switch kind {
+	case refusalProbe:
 		verdict = s.creds.RejectedProbe
+	case refusalSeatFree:
+		verdict = s.creds.RejectedSeatFree
+	case refusalPlain:
 	}
 	return s.verdictError(verdict(s.acct.Name, creds), err)
 }
+
+// refusalKind says what dial a refused login was.
+type refusalKind int
+
+const (
+	refusalPlain    refusalKind = iota
+	refusalProbe                // a growth probe past a lapsed soft cap
+	refusalSeatFree             // into a seat the pool freed to check the password
+)
 
 // verdictError is the error a refused login ends with, given what the
 // Credentialer made of the refusal.

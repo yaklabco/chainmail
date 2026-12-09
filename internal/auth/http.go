@@ -42,10 +42,10 @@ var errTokenRedirect = errors.New("the token endpoint redirected, which chainmai
 // never calls Rejected: a refusal by a calendar server says nothing about
 // mail, so the caller decides what it means. Nor does a success prove the
 // credentials: an endpoint may answer without checking them. While the
-// account's IMAP login waits for its next retry window, requests fail
-// with a *RetryError and send nothing. Once the window is open they go on,
-// without taking it: the one login a window lets through is left to mail,
-// which reports how it went.
+// account's IMAP login is retrying a refusal, requests fail with a
+// *RetryError and send nothing, until an IMAP login gets in: the one
+// login a retry window lets through is left to mail, which reports how it
+// went.
 // Each request is bounded by 30
 // seconds. The transport under it is that of the client WithHTTPClient set,
 // or http.DefaultTransport.

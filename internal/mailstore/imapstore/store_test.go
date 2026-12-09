@@ -56,6 +56,10 @@ func (f *fixedCreds) RejectedProbe(account string, creds auth.Credentials) error
 	return f.Rejected(account, creds)
 }
 
+func (f *fixedCreds) RejectedSeatFree(account string, creds auth.Credentials) error {
+	return f.Rejected(account, creds)
+}
+
 func (f *fixedCreds) Rejected(account string, _ auth.Credentials) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -64,7 +64,15 @@ type pool[C pooled] struct {
 	softUntil     time.Time
 	lapsed        bool
 	refusedProbes int
-	open          int // connections dialing, borrowed or idle
+	// While a soft cap is on or lapsed, now and then, at verifyAt, a
+	// connection coming back is logged out instead of kept, and freedSeat
+	// marks the dial that takes its place: a login into a seat known to be
+	// free. It shows whether the password still works, which a growth
+	// probe's refusal cannot: a working one gets in, and a refused one is
+	// counted (auth.Manager.RejectedSeatFree).
+	freedSeat bool
+	verifyAt  time.Time
+	open      int // connections dialing, borrowed or idle
 	// dialing counts the connections in open that are still logging in.
 	dialing int
 	// closing are connections taken off open that are still logging out.
@@ -172,6 +180,12 @@ func (p *pool[C]) take(ctx context.Context, folder string, writable, background 
 			p.mu.Unlock()
 			return zero, mailstore.ErrBusy
 		}
+		if p.open == 0 && p.capLocked() == 0 {
+			// Nothing is open to come back, and the cap allows no dial:
+			// waiting would only run out the caller's time.
+			p.mu.Unlock()
+			return zero, errTableFull
+		}
 		p.waiting++
 		waited = true
 		wake := p.wake
@@ -221,6 +235,14 @@ func (p *pool[C]) put(c C) {
 		p.logout(c) // the pool closed or shrank
 		return
 	}
+	if p.verifyDueLocked() {
+		p.freedSeat = true
+		p.verifyAt = p.opts.now().Add(verifyEvery)
+		p.startLogoutLocked()
+		p.mu.Unlock()
+		p.logout(c) // its seat is for the next dial to check the password on
+		return
+	}
 	e := &idleConn[C]{c: c, since: p.opts.now()}
 	e.timer = time.AfterFunc(p.opts.idleLogout, func() { p.expire(e) })
 	p.idle = append(p.idle, e)
@@ -261,10 +283,33 @@ func (p *pool[C]) shrink() int {
 
 // softLapse is how long a soft cap first lasts after it was set, and
 // maxSoftLapse the longest refused growth probes stretch it to.
+// verifyEvery is how often a capped pool frees a seat to check the
+// password on.
 const (
 	softLapse    = 30 * time.Minute
 	maxSoftLapse = 16 * time.Hour
+	verifyEvery  = 30 * time.Minute
 )
+
+// verifyDueLocked reports whether a connection coming back should free
+// its seat for a check of the password: the pool is capped or probing,
+// no freed seat is waiting for its dial, and the time has come. The
+// connection may be the pool's only one: the next call then dials into
+// its seat, which a working password gets straight back into. p.mu must
+// be held.
+func (p *pool[C]) verifyDueLocked() bool {
+	return (p.softOn || p.lapsed) && !p.freedSeat && !p.opts.now().Before(p.verifyAt)
+}
+
+// takeFreedSeat reports whether the dial about to log in goes into a seat
+// the pool freed to check the password on, and uses that seat up.
+func (p *pool[C]) takeFreedSeat() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	freed := p.freedSeat
+	p.freedSeat = false
+	return freed
+}
 
 // capLocked is how many connections the pool may hold: max, or the soft
 // cap below it, until it lapses. p.mu must be held.
@@ -272,6 +317,11 @@ func (p *pool[C]) capLocked() int {
 	if p.softOn && !p.opts.now().Before(p.softUntil) {
 		p.softOn = false
 		p.lapsed = true
+		p.broadcastLocked()
+	}
+	if !p.softOn && p.lapsed && p.open-p.dialing == 0 {
+		// Nothing left the table might be full of: start afresh.
+		p.liftSoftLocked()
 	}
 	if p.softOn {
 		return min(p.max, p.soft)
@@ -284,6 +334,9 @@ func (p *pool[C]) liftSoftLocked() {
 	p.softOn = false
 	p.lapsed = false
 	p.refusedProbes = 0
+	p.freedSeat = false
+	p.verifyAt = time.Time{}
+	p.broadcastLocked()
 }
 
 // seatsLocked counts the seats the account holds on the server through
@@ -313,6 +366,9 @@ func (p *pool[C]) softCap(outside, probe bool) (n int, retire []C) {
 	}
 	if probe {
 		p.refusedProbes++
+	}
+	if established == 0 {
+		p.refusedProbes = 0
 	}
 	p.softOn = true
 	p.lapsed = false
@@ -361,6 +417,7 @@ func (p *pool[C]) loginSucceededLocked() {
 	if p.soft++; p.soft >= p.max {
 		p.liftSoftLocked()
 	}
+	p.broadcastLocked()
 }
 
 // lapseLocked is how long a soft cap set now lasts: softLapse, doubled

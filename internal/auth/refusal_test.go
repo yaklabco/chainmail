@@ -935,3 +935,57 @@ func TestTheProbeHoldLeavesSMTPAndCalendarAlone(t *testing.T) {
 		t.Errorf("IMAP Credentials during the hold = %v, want it held until the deadline", err)
 	}
 }
+
+// TestGrowthProbeRefusalsCountOnceTrustLapses checks that a growth probe
+// is read as the table only while an IMAP login got in within the hour:
+// after that, with no login to show the password works, its refusal is an
+// ordinary one.
+func TestGrowthProbeRefusalsCountOnceTrustLapses(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "pw")
+	release := f.m.Accepted("host", f.credentials(t, "host"))
+	defer release()
+	if err := f.m.RejectedProbe("host", f.credentials(t, "host")); !errors.Is(err, auth.ErrSessionLimit) {
+		t.Fatalf("RejectedProbe within the hour = %v, want ErrSessionLimit", err)
+	}
+	f.clock.Advance(time.Hour)
+	// Untrusted, it goes to Rejected: with a session open, the streak.
+	for range 2 {
+		if err := f.m.RejectedProbe("host", f.credentials(t, "host")); !errors.Is(err, auth.ErrSessionLimit) {
+			t.Fatalf("RejectedProbe after the hour = %v, want the streak's ErrSessionLimit", err)
+		}
+	}
+	requireRetrying(t, f.m.RejectedProbe("host", f.credentials(t, "host")), f.clock.Now().Add(2*time.Minute))
+}
+
+// TestGrowthProbeRefusalWhileRetryingCountsAWindow checks that a growth
+// probe that is also a retry window's login counts as one, so the retry
+// moves on and parks rather than hold the account for ever.
+func TestGrowthProbeRefusalWhileRetryingCountsAWindow(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "pw")
+	release := f.m.Accepted("host", f.credentials(t, "host"))
+	defer release()
+	for range 2 {
+		_ = f.m.Rejected("host", f.credentials(t, "host"))
+	}
+	requireRetrying(t, f.m.Rejected("host", f.credentials(t, "host")), f.clock.Now().Add(2*time.Minute))
+	waits := []time.Duration{2 * time.Minute, 10 * time.Minute, 30 * time.Minute, 30 * time.Minute, 30 * time.Minute, 30 * time.Minute}
+	for i, w := range waits {
+		f.clock.Advance(w)
+		err := f.m.RejectedProbe("host", f.credentials(t, "host"))
+		var rejected *auth.RejectedError
+		if errors.As(err, &rejected) {
+			if i != len(waits)-1 {
+				t.Fatalf("parked at window %d, want the sixth", i+1)
+			}
+			return
+		}
+		if !errors.Is(err, auth.ErrRetrying) {
+			t.Fatalf("window %d probe refusal = %v, want it counted", i+1, err)
+		}
+	}
+	t.Fatal("six refused windows did not park the account")
+}
