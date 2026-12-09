@@ -33,7 +33,7 @@ func (s *Store) OpenWatch(ctx context.Context, folder string) (mailstore.WatchCo
 	s.pool.holdOutside()
 	s.mu.Unlock()
 	w := &watchConn{s: s, folder: folder, signal: make(chan struct{}, 1)}
-	c, err := s.connectWith(ctx, w.handler())
+	c, err := s.connectWith(ctx, w.handler(), nil)
 	if err != nil {
 		s.pool.releaseOutside()
 		switch {
@@ -48,6 +48,7 @@ func (s *Store) OpenWatch(ctx context.Context, folder string) (mailstore.WatchCo
 		}
 		return nil, s.watchError(err)
 	}
+	s.pool.loginSucceeded() // counted as outside since its dial began
 	w.c = c
 	w.idle = c.client().Caps().Has(imap.CapIdle)
 	s.mu.Lock()

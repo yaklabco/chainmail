@@ -276,7 +276,8 @@ func (s *Store) ConnPeak() int { return s.pool.connPeak() }
 
 // PoolSize returns the most connections the store opens at once:
 // Options.PoolSize, less one for each time the server refused a connection
-// for being over its limit.
+// for being over its limit, or lower while a session limit inferred from
+// the account's open sessions caps the pool.
 func (s *Store) PoolSize() int { return s.pool.size() }
 
 // borrow takes a connection from the pool, preferring one with folder open,
@@ -291,7 +292,7 @@ func (s *Store) borrow(ctx context.Context, folder string, writable bool) (*conn
 
 // borrowAs is borrow, for background work when background is set, whatever
 // ctx says. A background dial the server refuses for being over its
-// connection limit shrinks the pool as any refusal does (dial), and is
+// connection limit, stated or inferred, caps the pool as dial says, and is
 // ErrBusy to the caller: the account is not down, it has no connection to
 // spare.
 func (s *Store) borrowAs(ctx context.Context, folder string, writable, background bool) (*conn, error) {
@@ -338,8 +339,10 @@ func (s *Store) release(c *conn) {
 // table, but tells no one and records nothing: the cap rises again as
 // logins get in.
 func (s *Store) dial(ctx context.Context) (*conn, error) {
-	c, err := s.connect(ctx)
+	c, err := s.connectWith(ctx, nil, s.pool.roomForDial)
 	switch {
+	case errors.Is(err, errNoSeat):
+		// No login went out; pool.take waits or reports busy.
 	case errors.Is(err, mailstore.ErrConnLimit):
 		s.connLimited(s.pool.shrink())
 	case errors.Is(err, auth.ErrSessionLimit):
@@ -384,16 +387,27 @@ func (s *Store) ProbeDial(ctx context.Context) (io.Closer, error) {
 }
 
 // connect logs in on a fresh connection and sorts what went wrong.
-func (s *Store) connect(ctx context.Context) (*conn, error) { return s.connectWith(ctx, nil) }
+func (s *Store) connect(ctx context.Context) (*conn, error) { return s.connectWith(ctx, nil, nil) }
+
+// errNoSeat is a pooled dial that sent no login: by the time it held the
+// login gate, an inferred session limit had capped the pool below it. It
+// matches auth.ErrSessionLimit and mailstore.ErrUnavailable.
+var errNoSeat = fmt.Errorf("%w: %w: the pool is at the server's session table", mailstore.ErrUnavailable, auth.ErrSessionLimit)
 
 // connectWith is connect, with unilateral, when set, hearing what the server
 // reports unprompted. Watch connections pass one.
-func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.UnilateralDataHandler) (*conn, error) {
+//
+// room, when set, runs once the login gate is held, and a false answer
+// ends the dial with errNoSeat before the credentials are asked for.
+func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.UnilateralDataHandler, room func() bool) (*conn, error) {
 	select {
 	case s.loginGate <- struct{}{}:
 		defer func() { <-s.loginGate }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+	if room != nil && !room() {
+		return nil, errNoSeat
 	}
 	creds, err := s.creds.Credentials(ctx, s.acct.Name)
 	if errors.Is(err, auth.ErrRetrying) {
@@ -406,7 +420,6 @@ func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.Unilater
 	switch {
 	case err == nil:
 		sess.release = s.creds.Accepted(s.acct.Name, creds)
-		s.pool.loginSucceeded()
 		return newConn(sess, s.opts.CommandTimeout, s.opts.Now), nil
 	case errors.Is(err, auth.ErrRejected):
 		return nil, s.refused(creds, err)

@@ -527,8 +527,13 @@ func TestRefusalsWhileSessionsAreOpenDoNotCountTowardsParking(t *testing.T) {
 		}
 	}
 	// One refusal starts the retry and one window is refused: two
-	// refusals, neither counted, with a session open.
-	requireRetrying(t, f.m.Rejected("host", f.credentials(t, "host")), f.clock.Now().Add(2*time.Minute))
+	// refusals, neither counted, with a session open. They may still be
+	// the server's session limit, and say so, so a pool caps on them.
+	err := f.m.Rejected("host", f.credentials(t, "host"))
+	requireRetrying(t, err, f.clock.Now().Add(2*time.Minute))
+	if !errors.Is(err, auth.ErrSessionLimit) {
+		t.Errorf("retry refusal with a session open = %v, want it to match ErrSessionLimit too", err)
+	}
 	f.clock.Advance(2 * time.Minute)
 	requireRetrying(t, f.m.Rejected("host", f.credentials(t, "host")), f.clock.Now().Add(10*time.Minute))
 	release()
@@ -560,7 +565,6 @@ func TestCalendarRequestsNeverTakeTheRetryWindow(t *testing.T) {
 	f := newFixture(t)
 	f.set(t, auth.PasswordSecret("host"), "pw")
 	requireRetrying(t, f.m.Rejected("host", f.proven(t, "host")), f.clock.Now().Add(2*time.Minute))
-	f.clock.Advance(2 * time.Minute)
 	c, err := f.m.HTTPClient("host")
 	if err != nil {
 		t.Fatal(err)
@@ -571,13 +575,19 @@ func TestCalendarRequestsNeverTakeTheRetryWindow(t *testing.T) {
 			_ = resp.Body.Close()
 		}
 		if !errors.Is(err, auth.ErrRetrying) {
-			t.Fatalf("calendar request while retrying = %v, want ErrRetrying", err)
+			t.Fatalf("calendar request before IMAP's window = %v, want ErrRetrying", err)
 		}
 	}
 	if n := hits.Load(); n != 0 {
-		t.Errorf("calendar server got %d requests while retrying, want 0", n)
+		t.Errorf("calendar server got %d requests before IMAP's window, want 0", n)
 	}
-	// The window is still there for mail.
+	f.clock.Advance(2 * time.Minute)
+	resp, err := c.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("calendar request once IMAP's window is open = %v, want it sent", err)
+	}
+	_ = resp.Body.Close()
+	// The request did not take the window: it is still there for mail.
 	f.credentials(t, "host")
 }
 
@@ -832,29 +842,6 @@ func TestSMTPRefusalWithAnOpenIMAPSessionOfTheSecretRetries(t *testing.T) {
 	defer release()
 	f.m.SecretChanged(auth.PasswordSecret("host"))
 	requireRetrying(t, f.m.RejectedSMTP("host", f.smtpCredentials(t, "host")), f.clock.Now().Add(2*time.Minute))
-}
-
-// TestCalendarRetryErrorNeverShowsAPastTime covers an IMAP retry window
-// that has opened while no IMAP login has come along yet: a calendar
-// request is still held, and its error names now, not a past time.
-func TestCalendarRetryErrorNeverShowsAPastTime(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	f.set(t, auth.PasswordSecret("host"), "pw")
-	requireRetrying(t, f.m.Rejected("host", f.proven(t, "host")), f.clock.Now().Add(2*time.Minute))
-	f.clock.Advance(5 * time.Minute)
-	c, err := f.m.HTTPClient("host")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := c.Get("http://127.0.0.1:1/")
-	if err == nil {
-		_ = resp.Body.Close()
-	}
-	var retry *auth.RetryError
-	if !errors.As(err, &retry) || retry.At.Before(f.clock.Now()) {
-		t.Errorf("calendar request = %v, want a RetryError no earlier than now", err)
-	}
 }
 
 // TestStateRetryAtIsZeroWhenAProtocolMayAlreadyRetry covers IMAP's window

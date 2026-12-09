@@ -1,6 +1,7 @@
 package imapstore
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -386,8 +387,9 @@ func TestStoreAtAFullSessionTableDoesNotParkAWorkingPassword(t *testing.T) {
 func TestStoreWatchAtAFullSessionTableMakesRoom(t *testing.T) {
 	t.Parallel()
 	ca := tlstest.New(t)
+	conns := new(atomic.Int32)
 	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
-		Username: "host@example.test", Password: "pw", MaxConns: 2, LimitError: bareNO,
+		Username: "host@example.test", Password: "pw", MaxConns: 2, LimitError: bareNO, Conns: conns,
 	})
 	limited := 0
 	mg := newManaged(t, ca, ep, "pw", Options{PoolSize: 4, OnConnLimit: func(int) { limited++ }})
@@ -409,6 +411,9 @@ func TestStoreWatchAtAFullSessionTableMakesRoom(t *testing.T) {
 		mg.s.release(c)
 	}
 	for range 24 * 60 {
+		// The server stops counting a session once its connection has
+		// closed, which can trail the client's LOGOUT.
+		waitFor(t, func() bool { return conns.Load() < 2 })
 		w, err := mg.s.OpenWatch(t.Context(), "INBOX")
 		if err != nil {
 			t.Fatalf("OpenWatch after the pool made room = %v", err)
@@ -441,13 +446,18 @@ func TestPoolSoftCapLeavesTheStatedCapAndRecovers(t *testing.T) {
 	// A fourth dial was refused: open counts it while the pool caps.
 	p.mu.Lock()
 	p.open++
+	p.dialing++
 	p.mu.Unlock()
 	if n, _ := p.softCap(false); n != 3 {
 		t.Fatalf("soft cap = %d, want 3, what the pool held", n)
 	}
 	p.mu.Lock()
 	p.open--
+	p.dialing--
 	p.mu.Unlock()
+	if p.roomForDial() {
+		t.Error("roomForDial = true at the soft cap, want false")
+	}
 	if n := p.size(); n != 3 {
 		t.Errorf("size = %d, want 3", n)
 	}
@@ -456,7 +466,15 @@ func TestPoolSoftCapLeavesTheStatedCapAndRecovers(t *testing.T) {
 	if n := p.shrink(); n != 4 {
 		t.Errorf("shrink = %d, want 4: the stated cap was 5", n)
 	}
+	// A login that only replaces a connection shows no new seat.
 	p.loginSucceeded()
+	if n := p.size(); n != 3 {
+		t.Errorf("size after a login that showed no new seat = %d, want 3", n)
+	}
+	// One that leaves the account holding a seat more does.
+	p.holdOutside()
+	p.loginSucceeded()
+	p.releaseOutside()
 	if n := p.size(); n != 4 {
 		t.Errorf("size after a login got in = %d, want 4: the soft cap reached the stated one and lapsed", n)
 	}
@@ -468,5 +486,70 @@ func TestPoolSoftCapLeavesTheStatedCapAndRecovers(t *testing.T) {
 	}
 	for _, c := range held {
 		p.put(c)
+	}
+}
+
+// waitFor polls cond until it holds, failing the test after 10 seconds.
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met within 10s")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestStoreBurstAtAFullSessionTableSendsOneLogin covers several calls that
+// all need a new connection at once while the table is full: their dials
+// queue behind the login gate, and once the first is refused, the rest
+// send no login. Then a call a minute for a day must never park the
+// working password.
+func TestStoreBurstAtAFullSessionTableSendsOneLogin(t *testing.T) {
+	t.Parallel()
+	var logins atomic.Int32
+	ca := tlstest.New(t)
+	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
+		Username: "host@example.test", Password: "pw", MaxConns: 2, LimitError: bareNO, Logins: &logins,
+	})
+	mg := newManaged(t, ca, ep, "pw", Options{PoolSize: 5})
+	var held []*conn
+	for range 2 {
+		c, err := mg.s.borrow(t.Context(), "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	t.Cleanup(func() {
+		for _, c := range held {
+			mg.s.release(c)
+		}
+	})
+	borrowBriefly := func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+		defer cancel()
+		if c, err := mg.s.borrow(ctx, "", false); err == nil {
+			mg.s.release(c)
+		}
+	}
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Go(borrowBriefly)
+	}
+	wg.Wait()
+	if n := logins.Load() - 2; n != 1 {
+		t.Errorf("logins the burst sent = %d, want 1", n)
+	}
+	for range 24 * 60 {
+		borrowBriefly()
+		mg.clock.advance(time.Minute)
+	}
+	if st := mg.state(t); st.Required || st.Retrying {
+		t.Fatalf("State = %+v, want ok: the password works", st)
+	}
+	if n := logins.Load() - 2; n != 1 {
+		t.Errorf("refused logins over the day = %d, want 1", n)
 	}
 }

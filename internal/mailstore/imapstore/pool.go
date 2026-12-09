@@ -46,12 +46,16 @@ type pool[C pooled] struct {
 	// a login while the pool held soft connections, a limit inferred from
 	// the account's open sessions rather than stated by the server
 	// (auth.ErrSessionLimit). It never changes max, from which stated
-	// limits are recorded. Each login that gets in raises it by one, and
-	// it lapses once it reaches max, so the pool grows back as seats free
-	// up, but only as fast as logins succeed: a table that stays full sees
-	// no more refused dials from the pool.
-	soft int
-	open int // connections dialing, borrowed or idle
+	// limits are recorded. softSeats is how many seats the account held
+	// when it was set. A login that gets in and leaves the account holding
+	// more seats than that raises it by one, and it lapses once it reaches
+	// max, so the pool grows back only as seats are shown to be free, and
+	// a table that stays full sees no more refused dials from the pool.
+	soft      int
+	softSeats int
+	open      int // connections dialing, borrowed or idle
+	// dialing counts the connections in open that are still logging in.
+	dialing int
 	// closing are connections taken off open that are still logging out.
 	// They no longer count against max, but the server still holds their
 	// slots, so openCount reports them.
@@ -126,16 +130,30 @@ func (p *pool[C]) take(ctx context.Context, folder string, writable, background 
 			}
 			if p.open < p.capLocked() {
 				p.open++
+				p.dialing++
 				p.peak = max(p.peak, p.slotsLocked())
 				p.mu.Unlock()
 				c, err := p.dial(ctx)
+				p.mu.Lock()
+				p.dialing--
 				if err != nil {
-					p.mu.Lock()
 					p.open--
 					p.broadcastLocked()
+					if errors.Is(err, errNoSeat) {
+						// The cap fell while this dial waited to log in:
+						// wait for a connection, as if there had been no
+						// room, or tell background work the pool is busy.
+						p.mu.Unlock()
+						if background {
+							return zero, mailstore.ErrBusy
+						}
+						continue
+					}
 					p.mu.Unlock()
 					return zero, err
 				}
+				p.loginSucceededLocked()
+				p.mu.Unlock()
 				return c, nil
 			}
 		}
@@ -239,21 +257,24 @@ func (p *pool[C]) capLocked() int {
 	return p.max
 }
 
-// softCap caps the pool at the connections it holds besides the one whose
-// dial was refused (inferred), or at what it holds after making room for a
+// softCap caps the pool at the connections it holds that have logged in
+// (inferred refusal of a pooled dial), or at one fewer, to make room for a
 // connection dialed outside it (outside), never below one, and takes idle
 // connections off the pool down to the cap, for the caller to log out, as
 // yieldSlot does. It never changes max.
 func (p *pool[C]) softCap(outside bool) (n int, retire []C) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if outside && p.open == 0 {
-		return p.capLocked(), nil // nothing of the pool's to give up
+	established := p.open - p.dialing
+	if outside {
+		if established == 0 {
+			return p.capLocked(), nil // nothing of the pool's to give up
+		}
+		established--
 	}
-	// For a pooled dial, open still counts the dial that was refused; for
-	// an outside one, the pool gives up one of its own.
-	p.soft = min(p.max, max(1, p.open-1))
-	for p.open > p.soft && len(p.idle) > 0 {
+	p.soft = min(p.max, max(1, established))
+	p.softSeats = p.slotsLocked() - p.dialing
+	for p.open-p.dialing > p.soft && len(p.idle) > 0 {
 		e := p.idle[0] // the oldest
 		p.idle = p.idle[1:]
 		if !e.timer.Stop() {
@@ -265,18 +286,40 @@ func (p *pool[C]) softCap(outside bool) (n int, retire []C) {
 	return p.soft, retire
 }
 
-// loginSucceeded raises a soft cap by one, after a login of the account
-// got in, so a seat freed is a seat the pool may use, and lifts it once it
-// reaches max.
+// loginSucceeded raises a soft cap by one when a login of the account
+// that got in leaves it holding more seats than when the cap was set, so a
+// seat shown free is a seat the pool may use, and lifts the cap once it
+// reaches max. A login that only replaces a connection that closed shows
+// no new seat, and changes nothing.
 func (p *pool[C]) loginSucceeded() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.loginSucceededLocked()
+}
+
+// loginSucceededLocked is loginSucceeded with p.mu held.
+func (p *pool[C]) loginSucceededLocked() {
 	if p.soft == 0 {
 		return
 	}
+	seats := p.slotsLocked() - p.dialing
+	if seats <= p.softSeats {
+		return
+	}
+	p.softSeats = seats
 	if p.soft++; p.soft >= p.max {
 		p.soft = 0
 	}
+}
+
+// roomForDial reports whether a pooled dial about to log in still has a
+// seat under the soft cap. A dial counted before a refusal lowered the cap
+// waits behind the login gate; once there, it sends nothing if the cap has
+// no room left.
+func (p *pool[C]) roomForDial() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.soft == 0 || p.open-p.dialing < p.soft
 }
 
 // yieldSlot makes room for a connection dialed outside the pool that the
@@ -299,6 +342,9 @@ func (p *pool[C]) yieldSlot() (n int, retire []C, atCap bool) {
 	if atCap {
 		p.max = max(1, p.max-1)
 		target = p.max
+	}
+	if p.soft > 0 {
+		p.soft = max(1, min(p.soft, target))
 	}
 	for p.open > target && len(p.idle) > 0 {
 		e := p.idle[0] // the oldest

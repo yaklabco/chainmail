@@ -21,8 +21,8 @@ var (
 	// ErrSessionLimit means a server refused an IMAP login while sessions
 	// that logged in with the same secret were still open. That reads as a
 	// limit on concurrent sessions, not a bad secret. It is inferred, not
-	// stated by the server, so callers neither shrink their pools nor
-	// record a connection limit for it.
+	// stated by the server, so callers record no connection limit for it,
+	// though a pool may hold off growing while it lasts.
 	ErrSessionLimit = errors.New("login refused while other sessions with the same credentials are open")
 )
 
@@ -83,20 +83,30 @@ const parkAfterWindows = 6
 const maxLimitStreak = 2
 
 // RetryError says when an account whose proven secret was refused tries
-// to log in again. It matches ErrRetrying only, never ErrRejected, so
+// to log in again. It matches ErrRetrying, and ErrSessionLimit when the
+// refusal met open IMAP sessions of the secret, never ErrRejected, so
 // nothing parks on it.
 type RetryError struct {
 	Account string
 	// At is the earliest the next login may go out.
 	At time.Time
+	// Limit is set when the refusal met open IMAP sessions of the secret,
+	// so it may be the server's session limit.
+	Limit bool
 }
 
 func (e *RetryError) Error() string {
 	return fmt.Sprintf("account %s: %v; next attempt at %s", e.Account, ErrRetrying, e.At.UTC().Format(time.RFC3339))
 }
 
-// Unwrap lets errors.Is(err, ErrRetrying) match.
-func (e *RetryError) Unwrap() error { return ErrRetrying }
+// Unwrap lets errors.Is match ErrRetrying, and ErrSessionLimit when Limit
+// is set.
+func (e *RetryError) Unwrap() []error {
+	if e.Limit {
+		return []error{ErrRetrying, ErrSessionLimit}
+	}
+	return []error{ErrRetrying}
+}
 
 // loginState is what the manager knows of logins with an account's
 // current secret. It is dropped whenever the account's generation moves,
@@ -231,9 +241,9 @@ type admission struct {
 // While proto is retrying, one login goes out per backoff window, across
 // every caller, and the rest get a RetryError without the secret. An HTTP
 // login never takes a window: while IMAP is retrying it gets the
-// RetryError too. IMAP retries resolve by themselves, since watches keep
-// logging in. An SMTP retry resolves only at the next send, so it does not
-// hold calendar requests.
+// RetryError too, until IMAP's window opens: if nothing logs in over IMAP
+// then, calendar requests go on rather than wait for it. An SMTP retry
+// resolves only at the next send, so it does not hold calendar requests.
 func (m *Manager) admit(ctx context.Context, account string, proto Protocol) (admission, error) {
 	for {
 		adm, wait, err := m.tryAdmit(ctx, account, proto)
@@ -262,9 +272,8 @@ func (m *Manager) tryAdmit(ctx context.Context, account string, proto Protocol) 
 	st := m.loginStateLocked(account)
 	adm := admission{proto: proto, gen: m.accountGen[account]}
 	if proto == ProtocolHTTP {
-		if rs := &st.retry[ProtocolIMAP]; rs.retrying() {
-			// IMAP's window may be open already, waiting for its login.
-			return admission{}, nil, &RetryError{Account: account, At: maxTime(rs.retryAt, m.now())}
+		if rs := &st.retry[ProtocolIMAP]; rs.retrying() && m.now().Before(rs.retryAt) {
+			return admission{}, nil, &RetryError{Account: account, At: rs.retryAt}
 		}
 		return adm, nil, nil
 	}
@@ -458,7 +467,7 @@ func (m *Manager) rejected(account string, creds Credentials, proto Protocol) er
 	m.logger.Warn("server refused credentials that worked before; retrying later",
 		"account", account, "protocol", proto.String(), "refusals", rs.refusals, "windows", rs.windows,
 		"open", live, "retry_at", rs.retryAt.UTC().Format(time.RFC3339))
-	return &RetryError{Account: account, At: rs.retryAt}
+	return &RetryError{Account: account, At: rs.retryAt, Limit: live > 0}
 }
 
 // errRefused is the cause of the RejectedError Rejected returns. Callers
@@ -507,11 +516,4 @@ func (m *Manager) Exclusive(ctx context.Context, account string) (context.Contex
 		close(ex.done)
 	}
 	return context.WithValue(ctx, exclusiveKey{}, ex), end, nil
-}
-
-func maxTime(a, b time.Time) time.Time {
-	if a.After(b) {
-		return a
-	}
-	return b
 }
