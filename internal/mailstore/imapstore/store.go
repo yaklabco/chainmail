@@ -21,11 +21,20 @@ import (
 	"github.com/yaklabco/chainmail/internal/provider"
 )
 
-// Credentialer issues login credentials for an account and hears when a
-// server refuses them. *auth.Manager implements it.
+// Credentialer issues login credentials for an account and hears how
+// logins with them went. *auth.Manager implements it.
 type Credentialer interface {
+	// Credentials returns what to log in with. An error matching
+	// auth.ErrRetrying means a refused secret waits for its next try.
 	Credentials(ctx context.Context, account string) (auth.Credentials, error)
-	Rejected(account string, creds auth.Credentials)
+	// Accepted hears that a login with creds got in. The store calls the
+	// func it returns once the session has ended.
+	Accepted(account string, creds auth.Credentials) (release func())
+	// Rejected hears that the server refused creds and says what that
+	// means: an *auth.RejectedError when the account is parked,
+	// auth.ErrSessionLimit when the server is over its session cap, or an
+	// *auth.RetryError when the account tries again later.
+	Rejected(account string, creds auth.Credentials) error
 }
 
 // Options tune a Store. The zero value gives the spec's values.
@@ -133,8 +142,9 @@ type Store struct {
 	// loginGate holds one token, and every dial takes it, so logins wait in
 	// line and a bad password is tried once, not once per pooled connection.
 	// That holds after a password is rotated or revoked while the daemon
-	// runs, too. The account parks on the refusal, and the dials behind it
-	// get AUTH_REQUIRED from the Credentialer without dialing. The cost is
+	// runs, too. The account parks on the refusal, or waits to retry a
+	// password that logged in before, and the dials behind it get
+	// AUTH_REQUIRED or a retry error from the Credentialer without dialing. The cost is
 	// that concurrent dials, which happen when the pool fills, run one after
 	// another. It is a channel rather than a mutex so a waiter can give up
 	// when its context ends.
@@ -375,16 +385,19 @@ func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.Unilater
 		return nil, ctx.Err()
 	}
 	creds, err := s.creds.Credentials(ctx, s.acct.Name)
+	if errors.Is(err, auth.ErrRetrying) {
+		return nil, fmt.Errorf("%w: %w", mailstore.ErrUnavailable, err)
+	}
 	if err != nil {
 		return nil, err
 	}
 	sess, err := Dial(ctx, s.acct.IMAP, creds, DialOptions{RootCAs: s.opts.RootCAs, Timeout: s.dialTimeout, unilateral: unilateral})
 	switch {
 	case err == nil:
+		sess.release = s.creds.Accepted(s.acct.Name, creds)
 		return newConn(sess, s.opts.CommandTimeout, s.opts.Now), nil
 	case errors.Is(err, auth.ErrRejected):
-		s.creds.Rejected(s.acct.Name, creds)
-		return nil, &auth.RejectedError{Hint: rejectedHint(s.acct), Err: err}
+		return nil, s.refused(creds, err)
 	case isConnLimit(err):
 		return nil, fmt.Errorf("%w: %w: %s refused another connection: %w", mailstore.ErrUnavailable, mailstore.ErrConnLimit, s.acct.Name, err)
 	case ctx.Err() != nil:
@@ -410,6 +423,33 @@ func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.Unilater
 		// A transport or TLS failure, or a BYE, before the credentials went
 		// out: worth a fresh connection.
 		return nil, fmt.Errorf("%w: %w", errConnLost, err)
+	}
+}
+
+// refused tells the Credentialer the server refused creds, and returns the
+// error the login ends with. Only a parked account's error matches
+// auth.ErrRejected: a refusal read as the server's session cap is a
+// connection limit, and one of a password that logged in before leaves the
+// account unavailable until its retry.
+func (s *Store) refused(creds auth.Credentials, err error) error {
+	verdict := s.creds.Rejected(s.acct.Name, creds)
+	// The server's reply, without the auth.ErrRejected that Dial wrapped
+	// it in, for the errors that must not match it.
+	reply := errLogin
+	if ie := (*imap.Error)(nil); errors.As(err, &ie) {
+		reply = ie
+	}
+	var rejected *auth.RejectedError
+	switch {
+	case errors.Is(verdict, auth.ErrSessionLimit):
+		return fmt.Errorf("%w: %w: %s refused a login while other sessions are logged in: %w",
+			mailstore.ErrUnavailable, mailstore.ErrConnLimit, s.acct.Name, reply)
+	case errors.Is(verdict, auth.ErrRetrying):
+		return fmt.Errorf("%w: %w: %w", mailstore.ErrUnavailable, verdict, reply)
+	case errors.As(verdict, &rejected) && rejected.Hint != "":
+		return &auth.RejectedError{Hint: rejected.Hint, Err: err}
+	default:
+		return &auth.RejectedError{Hint: rejectedHint(s.acct), Err: err}
 	}
 }
 

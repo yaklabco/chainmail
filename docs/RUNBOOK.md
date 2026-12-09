@@ -4,6 +4,29 @@ The runbook has moved to the Operations section of the documentation site: https
 
 Cutting a release is now at https://chainmail.sh/docs/developers/releasing.
 
+## Refused logins
+
+`chainmail accounts list` shows each account's auth state in its STATE column:
+
+| State | Meaning |
+|---|---|
+| `ok` | The credentials are stored and no server has refused them. |
+| `retrying` | A server refused a password or token that logged in before. The DETAIL column says when chainmail tries it again. |
+| `auth required` | The credentials are missing, or a server refused them for good. The DETAIL column says what to run. |
+
+A server can refuse a good password for a while. Mailwright answers a login past its per-account session cap with a NO that carries no response code, which reads the same as a wrong password. So chainmail parks an account at once only when its credentials have never logged in since they were stored. A refusal of credentials that have logged in leaves the account `retrying`:
+
+- Calls and watches on the account fail with `SERVER_UNAVAILABLE` and a hint giving the next attempt. Nothing sends the credentials until then.
+- The first retry goes out 2 minutes after the refusal, the next 10 minutes after the second refusal, and the last 30 minutes after the third. Each window lets one login through, whichever caller asks first.
+- Any login that gets in ends the retrying state, and the account works as before.
+- A fourth refusal in a row parks the account as `auth required`, about 42 minutes after the first. Then run `chainmail secret set accounts/<name>`, or `chainmail auth login <name>` for an OAuth account.
+
+A refusal while other sessions of the account are logged in with the same credentials is read as the server's session limit, not a bad password. The connection pool shrinks by one, and the auth state does not change. At most two refusals in a row are read so. A third, with no login between, is treated as a refusal of the credentials, so a password revoked while an IDLE session stays open is not resent on every dial.
+
+`chainmail accounts probe`, which also runs after `chainmail secret set`, opens connections until the server refuses one. While it runs, other logins of the account wait until it has logged out, so none of them meets the session table the probe fills.
+
+The daemon logs each step at INFO or WARN with the account name: a refusal that starts retrying, each retry, a login that works again, and parking.
+
 ## Calendars
 
 ### Calendar sync state

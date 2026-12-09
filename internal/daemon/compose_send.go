@@ -435,15 +435,22 @@ func (e *smtpRejectedError) Error() string { return "the SMTP server rejected th
 func (e *smtpRejectedError) Unwrap() error { return e.err }
 
 // dialOutcome returns the error a call ends with when it ends with the
-// dial's err. A refusal of the credentials parks the account as SP1 does,
-// and becomes AUTH_REJECTED with the hint parking gives. Other errors are
-// returned as they are.
+// dial's err. A refusal of credentials that never logged in parks the
+// account as SP1 does, and becomes AUTH_REJECTED with the hint parking
+// gives. A refusal of credentials that logged in before leaves the account
+// retrying (auth.Manager.RejectedSMTP), and becomes SERVER_UNAVAILABLE.
+// Other errors are returned as they are.
 func (c *composeService) dialOutcome(acct config.ResolvedAccount, err error) error {
 	var rejected *smtpRejectedError
 	if !errors.As(err, &rejected) {
 		return err
 	}
-	c.s.auth.Rejected(acct.Name, rejected.creds)
+	verdict := c.s.auth.RejectedSMTP(acct.Name, rejected.creds)
+	var retry *auth.RetryError
+	if errors.As(verdict, &retry) {
+		return api.New(connect.CodeUnavailable, api.ReasonServerUnavailable, api.Detail(toConnectError(retry)).GetHint(),
+			&fixedTextError{msg: "the SMTP server refused credentials that worked before; nothing was sent", err: rejected.err})
+	}
 	hint := ""
 	if st, serr := c.s.auth.State(acct.Name); serr == nil {
 		hint = st.Detail
@@ -462,6 +469,10 @@ func (c *composeService) connect(ctx context.Context, acct config.ResolvedAccoun
 	}
 	conn, err := c.dial(ctx, acct.SMTP, creds, sender.DialOptions{RootCAs: c.s.opts.RootCAs})
 	if err == nil {
+		// The login proves the credentials. SMTP sessions are short and
+		// never meet the IMAP server's session cap, so none is counted as
+		// open.
+		c.s.auth.Accepted(acct.Name, creds)()
 		return conn, nil
 	}
 	switch {

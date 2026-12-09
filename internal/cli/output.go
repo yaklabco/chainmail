@@ -88,6 +88,8 @@ func stateLabel(s chainmailv1.AuthState) string {
 		return "ok"
 	case chainmailv1.AuthState_AUTH_STATE_REQUIRED:
 		return "auth required"
+	case chainmailv1.AuthState_AUTH_STATE_RETRYING:
+		return "retrying"
 	default:
 		return "unknown"
 	}

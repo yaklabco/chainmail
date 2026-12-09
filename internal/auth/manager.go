@@ -67,7 +67,12 @@ type SecretStore interface {
 // State says whether an account can log in without a human.
 type State struct {
 	Required bool
-	// Detail says why, and what to run, when Required is set.
+	// Retrying is set while a secret that logged in before is being
+	// tried again after the server refused it. RetryAt is the earliest
+	// the next login may go out.
+	Retrying bool
+	RetryAt  time.Time
+	// Detail says why, and what to run, when Required or Retrying is set.
 	Detail string
 }
 
@@ -102,6 +107,7 @@ type Manager struct {
 	cfg        *config.Config
 	store      SecretStore
 	now        func() time.Time
+	logger     *slog.Logger
 	httpClient *http.Client
 	endpoint   *oauth2.Endpoint
 
@@ -126,6 +132,16 @@ type Manager struct {
 	// account does not hide a rejection on another. Credentials carry the
 	// generation of the secret they hold.
 	accountGen map[string]uint64
+	// logins holds what is known of logins with each account's current
+	// secret: whether one got in, how many sessions are open, and the
+	// retry state after a refusal. A generation change drops the entry.
+	logins map[string]*loginState
+	// live counts each account's open sessions by the secret they logged
+	// in with. Unlike logins it outlives generations: a session stays
+	// open on the server whatever happens to the vault.
+	live map[string]map[fingerprint]int
+	// exclusive holds the accounts whose logins one caller has to itself.
+	exclusive map[string]*exclusive
 }
 
 // Option configures a Manager.
@@ -134,6 +150,16 @@ type Option func(*Manager)
 // WithClock replaces time.Now for login expiry. Access token expiry follows
 // the oauth2 package's own clock.
 func WithClock(now func() time.Time) Option { return func(m *Manager) { m.now = now } }
+
+// WithLogger sets where the manager logs refusals, retries and parking.
+// A nil logger keeps the default, which discards everything.
+func WithLogger(l *slog.Logger) Option {
+	return func(m *Manager) {
+		if l != nil {
+			m.logger = l
+		}
+	}
+}
 
 // WithHTTPClient sets the client used for token requests and OIDC discovery,
 // and whose transport HTTPClient builds on. A nil client keeps the default.
@@ -157,11 +183,15 @@ func NewManager(cfg *config.Config, store SecretStore, opts ...Option) *Manager 
 		cfg:        cfg,
 		store:      store,
 		now:        time.Now,
+		logger:     slog.New(slog.DiscardHandler),
 		httpClient: &http.Client{Timeout: 30 * time.Second},
 		required:   map[string]string{},
 		pending:    map[string]pendingLogin{},
 		sources:    map[string]oauth2.TokenSource{},
 		accountGen: map[string]uint64{},
+		logins:     map[string]*loginState{},
+		live:       map[string]map[fingerprint]int{},
+		exclusive:  map[string]*exclusive{},
 		discovered: map[string]oauth2.Endpoint{},
 	}
 	for _, opt := range opts {
@@ -197,6 +227,9 @@ func (m *Manager) State(account string) (State, error) {
 	if hint, ok := m.requiredHint(account); ok {
 		return State{Required: true, Detail: hint}, nil
 	}
+	if at, ok := m.retryAt(account); ok {
+		return State{Retrying: true, RetryAt: at, Detail: retryDetail(at)}, nil
+	}
 	for _, name := range neededSecrets(acct) {
 		_, err := m.store.Get(name)
 		if errors.Is(err, vault.ErrNotFound) {
@@ -213,6 +246,11 @@ func (m *Manager) State(account string) (State, error) {
 // access tokens are cached and refreshed 5 minutes before they expire. A
 // refresh runs to completion even if ctx ends, bounded by the HTTP client's
 // timeout, because the oauth2 package keeps the context it was built with.
+//
+// While account is retrying after a refusal (Rejected), Credentials hands
+// out one set per backoff window and returns a *RetryError to every other
+// caller, so no other connection sends the secret meanwhile. While another
+// caller holds the account's logins (Exclusive), it waits.
 func (m *Manager) Credentials(ctx context.Context, account string) (Credentials, error) {
 	acct, err := m.cfg.Account(account)
 	if err != nil {
@@ -221,10 +259,21 @@ func (m *Manager) Credentials(ctx context.Context, account string) (Credentials,
 	if hint, ok := m.requiredHint(account); ok {
 		return Credentials{}, &RequiredError{Account: account, Hint: hint}
 	}
-	if acct.Auth == provider.AuthPassword {
-		return m.passwordCredentials(acct)
+	if err := m.awaitExclusive(ctx, account); err != nil {
+		return Credentials{}, err
 	}
-	return m.oauthCredentials(ctx, acct)
+	attempt, err := m.admit(account)
+	if err != nil {
+		return Credentials{}, err
+	}
+	var c Credentials
+	if acct.Auth == provider.AuthPassword {
+		c, err = m.passwordCredentials(acct)
+	} else {
+		c, err = m.oauthCredentials(ctx, acct)
+	}
+	c.attempt = attempt
+	return c, err
 }
 
 // passwordCredentials reads account's password like a seqlock: the
@@ -333,28 +382,6 @@ func exchangeHint(acct config.ResolvedAccount, err error) (hint string, definiti
 	return "run: chainmail auth login " + acct.Name + " again", true
 }
 
-// Rejected records that a server refused creds, which Credentials issued
-// for account. chainmail stops using them until a human changes a secret or
-// logs in again. If account's secrets or auth state changed since creds were
-// issued, the refusal is of credentials already replaced, and Rejected does
-// nothing, so the new ones get their chance.
-func (m *Manager) Rejected(account string, creds Credentials) {
-	acct, err := m.cfg.Account(account)
-	if err != nil {
-		return
-	}
-	hint := "the server rejected the password; run: chainmail secret set " + PasswordSecret(account)
-	if acct.Auth == provider.AuthOAuth2 {
-		hint = "the server rejected the access token; run: chainmail auth login " + account
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.accountGen[account] != creds.gen {
-		return
-	}
-	m.markRequiredLocked(account, hint)
-}
-
 // SecretChanged clears the auth state of every account that uses the secret called name.
 func (m *Manager) SecretChanged(name string) {
 	m.mu.Lock()
@@ -367,6 +394,7 @@ func (m *Manager) SecretChanged(name string) {
 		if slices.Contains(usedSecrets(acct), name) {
 			delete(m.required, account)
 			delete(m.sources, account)
+			delete(m.logins, account)
 			m.accountGen[account]++
 		}
 	}
@@ -461,6 +489,7 @@ func (m *Manager) FinishLogin(ctx context.Context, account, redirectURL string) 
 	m.mu.Lock()
 	m.dropPendingLocked(account, p)
 	delete(m.required, account)
+	delete(m.logins, account)
 	m.sources[account] = src
 	m.accountGen[account]++
 	m.mu.Unlock()
@@ -489,7 +518,19 @@ func (m *Manager) markRequiredAt(account, hint string, gen uint64) bool {
 func (m *Manager) markRequiredLocked(account, hint string) {
 	m.required[account] = hint
 	delete(m.sources, account)
+	delete(m.logins, account)
 	m.accountGen[account]++
+}
+
+// retryAt returns when account next tries a login, if it is retrying.
+func (m *Manager) retryAt(account string) (time.Time, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.logins[account]
+	if !ok || !st.retrying() {
+		return time.Time{}, false
+	}
+	return st.retryAt, true
 }
 
 // generation returns account's generation, which Credentials carry.

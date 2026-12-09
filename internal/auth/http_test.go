@@ -116,7 +116,7 @@ func TestHTTPClientParkedAccountIsRequired(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	f.set(t, auth.PasswordSecret("host"), "pw")
-	f.m.Rejected("host", f.credentials(t, "host"))
+	_ = f.m.Rejected("host", f.credentials(t, "host"))
 	c, err := f.m.HTTPClient("host")
 	if err != nil {
 		t.Fatalf("HTTPClient: %v", err)

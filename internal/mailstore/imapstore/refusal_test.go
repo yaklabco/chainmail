@@ -1,0 +1,327 @@
+package imapstore
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/yaklabco/chainmail/internal/auth"
+	"github.com/yaklabco/chainmail/internal/config"
+	"github.com/yaklabco/chainmail/internal/imap"
+	"github.com/yaklabco/chainmail/internal/mailstore"
+	"github.com/yaklabco/chainmail/internal/provider"
+	"github.com/yaklabco/chainmail/internal/testutil/imaptest"
+	"github.com/yaklabco/chainmail/internal/testutil/tlstest"
+)
+
+// bareNO is a refusal with no response code, which some servers send for a
+// wrong password and others for a full session table.
+var bareNO = &imap.Error{Type: imap.StatusResponseTypeNo, Text: "Authentication failed"}
+
+// secretMap is a vault for auth.Manager.
+type secretMap struct {
+	mu sync.Mutex
+	m  map[string][]byte
+}
+
+func (s *secretMap) Get(name string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v, ok := s.m[name]; ok {
+		return v, nil
+	}
+	return nil, fmt.Errorf("no secret %s: %w", name, errNoSecret)
+}
+
+func (s *secretMap) Set(name string, value []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.m[name] = value
+	return nil
+}
+
+var errNoSecret = errors.New("not found")
+
+// managed is a store whose credentials come from a real auth.Manager.
+type managed struct {
+	s     *Store
+	m     *auth.Manager
+	clock *testClock
+}
+
+func newManaged(t *testing.T, ca *tlstest.CA, ep provider.Endpoint, password string, opts Options) managed {
+	t.Helper()
+	cfg, err := config.Parse(fmt.Appendf(nil, `
+[accounts.host]
+provider = "custom"
+address = "host@example.test"
+imap = { host = "127.0.0.1", port = %d, security = "tls" }
+smtp = { host = "127.0.0.1", port = 1, security = "tls" }
+`, ep.Port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct, err := cfg.Account("host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := &testClock{t: time.Date(2026, 12, 9, 15, 41, 32, 0, time.UTC)}
+	vault := &secretMap{m: map[string][]byte{auth.PasswordSecret("host"): []byte(password)}}
+	m := auth.NewManager(cfg, vault, auth.WithClock(clock.now))
+	opts.RootCAs = ca.Pool
+	if opts.Backoff == nil {
+		opts.Backoff = noBackoff
+	}
+	s := New(acct, m, opts)
+	t.Cleanup(func() { _ = s.Close() })
+	return managed{s: s, m: m, clock: clock}
+}
+
+func (mg managed) state(t *testing.T) auth.State {
+	t.Helper()
+	st, err := mg.m.State("host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// dropPooled logs out every idle pooled connection, so the next call dials.
+func (mg managed) dropPooled(t *testing.T) {
+	t.Helper()
+	c, err := mg.s.borrow(t.Context(), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.kill()
+	mg.s.release(c)
+	if n := mg.s.OpenConns(); n != 0 {
+		t.Fatalf("open connections = %d after dropping the pooled one, want 0", n)
+	}
+}
+
+func TestStoreProvenPasswordSurvivesATransientRefusal(t *testing.T) {
+	t.Parallel()
+	var (
+		logins atomic.Int32
+		refuse atomic.Bool
+	)
+	ca := tlstest.New(t)
+	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
+		Username: "host@example.test", Password: "pw", Logins: &logins,
+		Refuse: func() error {
+			if refuse.Load() {
+				return bareNO
+			}
+			return nil
+		},
+	})
+	mg := newManaged(t, ca, ep, "pw", Options{})
+	if _, err := mg.s.ListFolders(t.Context()); err != nil {
+		t.Fatalf("first ListFolders: %v", err)
+	}
+	mg.dropPooled(t)
+
+	// The server refuses one login with a bare NO, as Mailwright does at
+	// its session cap or on a passing fault.
+	refuse.Store(true)
+	before := logins.Load()
+	_, err := mg.s.ListFolders(t.Context())
+	if !errors.Is(err, mailstore.ErrUnavailable) || errors.Is(err, auth.ErrRejected) || errors.Is(err, auth.ErrAuthRequired) {
+		t.Fatalf("ListFolders after a refusal = %v, want unavailable and neither rejected nor auth required", err)
+	}
+	if st := mg.state(t); st.Required || !st.Retrying {
+		t.Fatalf("State = %+v, want retrying, not required", st)
+	}
+	// Until the backoff passes, nothing sends the password.
+	for range 3 {
+		if _, err := mg.s.ListFolders(t.Context()); !errors.Is(err, mailstore.ErrUnavailable) || !errors.Is(err, auth.ErrRetrying) {
+			t.Fatalf("ListFolders while retrying = %v, want unavailable and retrying", err)
+		}
+	}
+	if n := logins.Load() - before; n != 1 {
+		t.Errorf("logins while retrying = %d, want 1: only the refused one", n)
+	}
+
+	refuse.Store(false)
+	mg.clock.advance(2 * time.Minute)
+	if _, err := mg.s.ListFolders(t.Context()); err != nil {
+		t.Fatalf("ListFolders after the backoff: %v", err)
+	}
+	if st := mg.state(t); st.Required || st.Retrying {
+		t.Errorf("State = %+v, want ok after a login got in", st)
+	}
+}
+
+func TestStoreNeverProvenPasswordParksOnABareNO(t *testing.T) {
+	t.Parallel()
+	var logins atomic.Int32
+	ca := tlstest.New(t)
+	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{Username: "host@example.test", Password: "right", Logins: &logins})
+	mg := newManaged(t, ca, ep, "typo", Options{})
+	_, err := mg.s.ListFolders(t.Context())
+	var rejected *auth.RejectedError
+	if !errors.As(err, &rejected) {
+		t.Fatalf("ListFolders = %v, want a RejectedError", err)
+	}
+	var ie *imap.Error
+	if !errors.As(err, &ie) {
+		t.Errorf("ListFolders = %v, want the server's reply kept in the chain", err)
+	}
+	if st := mg.state(t); !st.Required {
+		t.Errorf("State = %+v, want required", st)
+	}
+	if _, err := mg.s.ListFolders(t.Context()); !errors.Is(err, auth.ErrAuthRequired) {
+		t.Errorf("second ListFolders = %v, want ErrAuthRequired", err)
+	}
+	if n := logins.Load(); n != 1 {
+		t.Errorf("logins = %d, want 1", n)
+	}
+}
+
+func TestStoreProvenPasswordParksWhenRefusalsPersist(t *testing.T) {
+	t.Parallel()
+	var (
+		logins atomic.Int32
+		refuse atomic.Bool
+	)
+	ca := tlstest.New(t)
+	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
+		Username: "host@example.test", Password: "pw", Logins: &logins,
+		Refuse: func() error {
+			if refuse.Load() {
+				return bareNO
+			}
+			return nil
+		},
+	})
+	mg := newManaged(t, ca, ep, "pw", Options{})
+	if _, err := mg.s.ListFolders(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mg.dropPooled(t)
+	refuse.Store(true)
+	before := logins.Load()
+	for _, wait := range []time.Duration{0, 2 * time.Minute, 10 * time.Minute} {
+		mg.clock.advance(wait)
+		if _, err := mg.s.ListFolders(t.Context()); !errors.Is(err, mailstore.ErrUnavailable) || errors.Is(err, auth.ErrRejected) {
+			t.Fatalf("ListFolders after %v = %v, want unavailable", wait, err)
+		}
+	}
+	mg.clock.advance(30 * time.Minute)
+	if _, err := mg.s.ListFolders(t.Context()); !errors.Is(err, auth.ErrRejected) {
+		t.Fatalf("fourth refused ListFolders = %v, want ErrRejected: the account parks", err)
+	}
+	if st := mg.state(t); !st.Required {
+		t.Errorf("State = %+v, want required", st)
+	}
+	if n := logins.Load() - before; n != 4 {
+		t.Errorf("refused logins = %d, want 4", n)
+	}
+}
+
+func TestStoreProbeAtTheSessionCapIsALimit(t *testing.T) {
+	t.Parallel()
+	ca := tlstest.New(t)
+	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
+		Username: "host@example.test", Password: "pw", MaxConns: 3, LimitError: bareNO,
+	})
+	mg := newManaged(t, ca, ep, "pw", Options{})
+	var conns []io.Closer
+	t.Cleanup(func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	for range 3 {
+		c, err := mg.s.ProbeDial(t.Context())
+		if err != nil {
+			t.Fatalf("ProbeDial under the cap: %v", err)
+		}
+		conns = append(conns, c)
+	}
+	_, err := mg.s.ProbeDial(t.Context())
+	if !errors.Is(err, mailstore.ErrConnLimit) || errors.Is(err, auth.ErrRejected) {
+		t.Fatalf("ProbeDial past the cap = %v, want ErrConnLimit and not ErrRejected", err)
+	}
+	if st := mg.state(t); st.Required || st.Retrying {
+		t.Errorf("State = %+v, want ok: three sessions with the same password are logged in", st)
+	}
+}
+
+func TestStorePoolGrowthAtTheSessionCapShrinksThePool(t *testing.T) {
+	t.Parallel()
+	ca := tlstest.New(t)
+	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
+		Username: "host@example.test", Password: "pw", MaxConns: 2, LimitError: bareNO,
+	})
+	mg := newManaged(t, ca, ep, "pw", Options{PoolSize: 4})
+	var held []*conn
+	for range 2 {
+		c, err := mg.s.borrow(t.Context(), "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	_, err := mg.s.borrow(t.Context(), "", false)
+	if !errors.Is(err, mailstore.ErrConnLimit) || errors.Is(err, auth.ErrRejected) {
+		t.Fatalf("third borrow = %v, want ErrConnLimit and not ErrRejected", err)
+	}
+	for _, c := range held {
+		mg.s.release(c)
+	}
+	if n := mg.s.PoolSize(); n != 3 {
+		t.Errorf("pool size = %d, want 3 after one limit refusal", n)
+	}
+	if st := mg.state(t); st.Required || st.Retrying {
+		t.Errorf("State = %+v, want ok", st)
+	}
+}
+
+// TestStoreConcurrentCallersSendOneRetry checks that, once the backoff has
+// passed, only one of many concurrent calls logs in.
+func TestStoreConcurrentCallersSendOneRetry(t *testing.T) {
+	t.Parallel()
+	var (
+		logins atomic.Int32
+		refuse atomic.Bool
+	)
+	ca := tlstest.New(t)
+	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
+		Username: "host@example.test", Password: "pw", Logins: &logins,
+		Refuse: func() error {
+			if refuse.Load() {
+				return bareNO
+			}
+			return nil
+		},
+	})
+	mg := newManaged(t, ca, ep, "pw", Options{})
+	if _, err := mg.s.ListFolders(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	mg.dropPooled(t)
+	refuse.Store(true)
+	if _, err := mg.s.ListFolders(t.Context()); !errors.Is(err, auth.ErrRetrying) {
+		t.Fatalf("ListFolders = %v, want retrying", err)
+	}
+	mg.clock.advance(2 * time.Minute)
+	before := logins.Load()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if _, err := mg.s.ListFolders(t.Context()); err == nil {
+				t.Error("ListFolders succeeded against a refusing server")
+			}
+		})
+	}
+	wg.Wait()
+	if n := logins.Load() - before; n != 1 {
+		t.Errorf("logins = %d, want 1: one retry per window", n)
+	}
+}

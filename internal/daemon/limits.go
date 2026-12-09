@@ -410,7 +410,16 @@ func (s *Server) probeLocked(ctx context.Context, acct config.ResolvedAccount, o
 		return errProbeUnsupported
 	}
 	inUse := s.stores.countConns(acct)
-	n, err := limits.Probe(ctx, p.ProbeDial, s.lim.probeOpts)
+	// The probe fills the server's session table for the account. Holding
+	// the account's other logins until the probe has logged out keeps them
+	// from meeting the full table, which some servers answer with a bare
+	// NO that reads like a wrong password.
+	probeCtx, endHold, err := s.auth.Exclusive(ctx, acct.Name)
+	if err != nil {
+		return err
+	}
+	n, err := limits.Probe(probeCtx, p.ProbeDial, s.lim.probeOpts)
+	endHold()
 	if err != nil {
 		// A cancelled probe returns no count, and a failed one no cap.
 		return err

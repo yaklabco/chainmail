@@ -673,7 +673,9 @@ func (f fixedCredentials) Credentials(context.Context, string) (auth.Credentials
 	return auth.Credentials(f), nil
 }
 
-func (fixedCredentials) Rejected(string, auth.Credentials) {}
+func (fixedCredentials) Accepted(string, auth.Credentials) func() { return func() {} }
+
+func (fixedCredentials) Rejected(string, auth.Credentials) error { return auth.ErrRejected }
 
 // TestSMTPAuthRejectionAndHolds runs a send whose SMTP server refuses the
 // account's credentials while its IMAP server takes them, through the real

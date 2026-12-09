@@ -50,11 +50,14 @@ func (f *fixedCreds) Credentials(_ context.Context, account string) (auth.Creden
 	return f.creds, nil
 }
 
-func (f *fixedCreds) Rejected(string, auth.Credentials) {
+func (f *fixedCreds) Accepted(string, auth.Credentials) func() { return func() {} }
+
+func (f *fixedCreds) Rejected(account string, _ auth.Credentials) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.parked = true
 	f.rejected++
+	return &auth.RejectedError{Hint: "run: chainmail secret set accounts/" + account}
 }
 
 func (f *fixedCreds) rejections() int {

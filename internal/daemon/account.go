@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	chainmailv1 "github.com/yaklabco/chainmail/gen/chainmail/v1"
 	"github.com/yaklabco/chainmail/internal/api"
@@ -52,9 +53,14 @@ func (a *accountService) list() (*chainmailv1.ListAccountsResponse, error) {
 			AuthState:    chainmailv1.AuthState_AUTH_STATE_OK,
 			Capabilities: a.capabilities(),
 		}
-		if st.Required {
+		switch {
+		case st.Required:
 			pb.AuthState = chainmailv1.AuthState_AUTH_STATE_REQUIRED
 			pb.AuthDetail = st.Detail
+		case st.Retrying:
+			pb.AuthState = chainmailv1.AuthState_AUTH_STATE_RETRYING
+			pb.AuthDetail = st.Detail
+			pb.AuthRetryAt = timestamppb.New(st.RetryAt)
 		}
 		resp.Accounts = append(resp.Accounts, pb)
 	}
@@ -141,7 +147,8 @@ func (a *accountService) test(ctx context.Context, name string) (*chainmailv1.Te
 		return nil, err
 	}
 	resp := &chainmailv1.TestAccountResponse{Account: name}
-	resp.Imap = a.check(ctx, name, creds, func(ctx context.Context) ([]string, error) {
+	var refusedIMAP bool
+	resp.Imap, refusedIMAP = a.check(ctx, name, creds, a.s.auth.Rejected, func(ctx context.Context) ([]string, error) {
 		sess, err := imapstore.Dial(ctx, acct.IMAP, creds, imapstore.DialOptions{RootCAs: a.s.opts.RootCAs})
 		if err != nil {
 			return nil, err
@@ -158,40 +165,62 @@ func (a *accountService) test(ctx context.Context, name string) (*chainmailv1.Te
 		resp.Smtp = &chainmailv1.Check{Reason: api.ReasonAuthRejected, Error: "not attempted: the IMAP server rejected the same credentials"}
 		return resp, nil
 	}
-	resp.Smtp = a.check(ctx, name, creds, func(ctx context.Context) ([]string, error) {
+	if refusedIMAP {
+		// The IMAP server refused credentials that logged in before, so
+		// the account waits to retry them; SMTP does not send them meanwhile.
+		resp.Smtp = &chainmailv1.Check{Reason: api.ReasonServerUnavailable, Error: "not attempted: the IMAP server refused the same credentials; chainmail retries later"}
+		return resp, nil
+	}
+	resp.Smtp, _ = a.check(ctx, name, creds, a.s.auth.RejectedSMTP, func(ctx context.Context) ([]string, error) {
 		return nil, sender.Probe(ctx, acct.SMTP, creds, sender.DialOptions{RootCAs: a.s.opts.RootCAs})
 	})
 	return resp, nil
 }
 
-// check runs one connection test with creds. A rejection marks the account
-// as needing a human, so chainmail stops retrying credentials that could
-// lock it out, unless a human replaced them while the test ran.
-// Server trouble and timeouts say nothing about the credentials and leave the
-// auth state alone.
-func (a *accountService) check(ctx context.Context, account string, creds auth.Credentials, run func(context.Context) ([]string, error)) *chainmailv1.Check {
+// check runs one connection test with creds, and tells the auth manager
+// how the login went: a success proves the credentials, and a refusal goes
+// to rejected. A refusal of credentials that never logged in marks the
+// account as needing a human, so chainmail stops retrying credentials that
+// could lock it out, unless a human replaced them while the test ran. A
+// refusal of credentials that logged in before, or one read as the
+// server's session limit, is SERVER_UNAVAILABLE. Server trouble and
+// timeouts say nothing about the credentials and leave the auth state
+// alone. refused reports whether the server refused the credentials,
+// whatever that meant.
+func (a *accountService) check(ctx context.Context, account string, creds auth.Credentials,
+	rejected func(string, auth.Credentials) error, run func(context.Context) ([]string, error),
+) (c *chainmailv1.Check, refused bool) {
 	start := a.s.opts.Now()
 	caps, err := run(ctx)
-	c := &chainmailv1.Check{
+	c = &chainmailv1.Check{
 		Ok:           err == nil,
 		Capabilities: caps,
 		LatencyMs:    a.s.opts.Now().Sub(start).Milliseconds(),
 	}
 	if err == nil {
-		return c
+		// The test's session has logged out by now.
+		a.s.auth.Accepted(account, creds)()
+		return c, false
 	}
 	c.Error = err.Error()
 	switch {
 	case errors.Is(err, auth.ErrRejected):
-		c.Reason = api.ReasonAuthRejected
-		a.s.auth.Rejected(account, creds)
+		refused = true
+		verdict := rejected(account, creds)
+		var parked *auth.RejectedError
+		if errors.As(verdict, &parked) {
+			c.Reason = api.ReasonAuthRejected
+			break
+		}
+		c.Reason = api.ReasonServerUnavailable
+		c.Error = verdict.Error() + ": " + c.Error
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		// A canceled request is reported as TIMEOUT, as toConnectError does.
 		c.Reason = api.ReasonTimeout
 	default:
 		c.Reason = api.ReasonServerUnavailable
 	}
-	return c
+	return c, refused
 }
 
 // invalidTarget stands in for a client-supplied name that failed

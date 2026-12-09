@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/emersion/go-message/charset"
@@ -53,6 +54,10 @@ type Session struct {
 	conn net.Conn
 	// closeTimeout bounds LOGOUT in Close. Tests shorten it.
 	closeTimeout time.Duration
+	// release, when set, tells whoever issued the credentials that the
+	// session has ended. Close calls it once.
+	release     func()
+	releaseOnce sync.Once
 }
 
 // Dial connects to ep, secures the connection and logs in with creds.
@@ -202,6 +207,11 @@ func (s *Session) Capabilities() []string {
 // LOGOUT within the close timeout has its connection shut instead, and that
 // counts as closed: the session is gone either way.
 func (s *Session) Close() error {
+	defer s.releaseOnce.Do(func() {
+		if s.release != nil {
+			s.release()
+		}
+	})
 	// A deadline set on the connection would not hold, because imapclient
 	// resets the read deadline after every response, so a timer shuts the
 	// connection instead.

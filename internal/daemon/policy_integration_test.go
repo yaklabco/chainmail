@@ -40,7 +40,9 @@ func (c passwordCreds) Credentials(context.Context, string) (auth.Credentials, e
 	return auth.Credentials{Method: provider.AuthPassword, Username: c.user, Secret: dovecot.Password}, nil
 }
 
-func (passwordCreds) Rejected(string, auth.Credentials) {}
+func (passwordCreds) Accepted(string, auth.Credentials) func() { return func() {} }
+
+func (passwordCreds) Rejected(string, auth.Credentials) error { return auth.ErrRejected }
 
 // TestPolicyHeldSendLandsInDovecotDrafts sends past the policy gate against
 // a real IMAP server. A send with a blocked Bcc is held: nothing reaches

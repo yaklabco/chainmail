@@ -189,7 +189,7 @@ func TestRejectedUntilSecretChanges(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	f.set(t, auth.PasswordSecret("host"), "pw")
-	f.m.Rejected("host", f.credentials(t, "host"))
+	_ = f.m.Rejected("host", f.credentials(t, "host"))
 	_, err := f.m.Credentials(t.Context(), "host")
 	requireHint(t, err, "rejected")
 	if st, _ := f.m.State("host"); !st.Required {
@@ -209,7 +209,7 @@ func TestRejectionOfReplacedSecretIsIgnored(t *testing.T) {
 	// A human fixes the password while a login with the old one is in flight.
 	f.set(t, auth.PasswordSecret("host"), "new-pw")
 	f.m.SecretChanged(auth.PasswordSecret("host"))
-	f.m.Rejected("host", old)
+	_ = f.m.Rejected("host", old)
 	if st, _ := f.m.State("host"); st.Required {
 		t.Errorf("State = %+v, want ok: the rejected password was already replaced", st)
 	}
@@ -223,7 +223,7 @@ func TestRejectionOfCurrentCredentialsParks(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	f.set(t, auth.PasswordSecret("host"), "pw")
-	f.m.Rejected("host", f.credentials(t, "host"))
+	_ = f.m.Rejected("host", f.credentials(t, "host"))
 	if st, _ := f.m.State("host"); !st.Required {
 		t.Errorf("State = %+v, want required", st)
 	}
@@ -236,7 +236,7 @@ func TestOtherAccountsChangesDoNotHideRejection(t *testing.T) {
 	creds := f.credentials(t, "host")
 	f.set(t, auth.ClientSecret("g"), oauthtest.ClientSecret)
 	f.m.SecretChanged(auth.ClientSecret("g"))
-	f.m.Rejected("host", creds)
+	_ = f.m.Rejected("host", creds)
 	if st, _ := f.m.State("host"); !st.Required {
 		t.Errorf("State = %+v, want required: gm's secret changing says nothing about host", st)
 	}
@@ -255,7 +255,7 @@ func TestRejectionBeforeFinishLoginIsIgnored(t *testing.T) {
 	if err := f.m.FinishLogin(t.Context(), "gm", oauthtest.RedirectFor(t, ch.URL, oauthtest.Code)); err != nil {
 		t.Fatal(err)
 	}
-	f.m.Rejected("gm", old)
+	_ = f.m.Rejected("gm", old)
 	if st, _ := f.m.State("gm"); st.Required {
 		t.Errorf("State = %+v, want ok: the login replaced the rejected token", st)
 	}
@@ -304,7 +304,7 @@ func TestCredentialsTagMatchesPasswordRead(t *testing.T) {
 	if c.Secret != "new-pw" {
 		t.Fatalf("Secret = %q, want new-pw", c.Secret)
 	}
-	m.Rejected("host", c)
+	_ = m.Rejected("host", c)
 	if st, _ := m.State("host"); !st.Required {
 		t.Errorf("State = %+v, want required: the server rejected the password it was given", st)
 	}
@@ -324,7 +324,7 @@ func TestCredentialsTagMatchesTokenRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.Rejected("gm", c)
+	_ = m.Rejected("gm", c)
 	if st, _ := m.State("gm"); !st.Required {
 		t.Errorf("State = %+v, want required", st)
 	}

@@ -31,6 +31,10 @@ const (
 	AuthState_AUTH_STATE_OK AuthState = 1
 	// Credentials are missing or were rejected. auth_detail says what to run.
 	AuthState_AUTH_STATE_REQUIRED AuthState = 2
+	// The server refused credentials that logged in before. chainmail tries
+	// them once more at auth_retry_at, and parks the account if refusals go
+	// on. Calls meanwhile fail with SERVER_UNAVAILABLE. Nothing needs doing.
+	AuthState_AUTH_STATE_RETRYING AuthState = 3
 )
 
 // Enum value maps for AuthState.
@@ -39,11 +43,13 @@ var (
 		0: "AUTH_STATE_UNSPECIFIED",
 		1: "AUTH_STATE_OK",
 		2: "AUTH_STATE_REQUIRED",
+		3: "AUTH_STATE_RETRYING",
 	}
 	AuthState_value = map[string]int32{
 		"AUTH_STATE_UNSPECIFIED": 0,
 		"AUTH_STATE_OK":          1,
 		"AUTH_STATE_REQUIRED":    2,
+		"AUTH_STATE_RETRYING":    3,
 	}
 )
 
@@ -83,11 +89,15 @@ type Account struct {
 	// "password" or "oauth2".
 	AuthMethod string    `protobuf:"bytes,4,opt,name=auth_method,json=authMethod,proto3" json:"auth_method,omitempty"`
 	AuthState  AuthState `protobuf:"varint,5,opt,name=auth_state,json=authState,proto3,enum=chainmail.v1.AuthState" json:"auth_state,omitempty"`
-	// Why auth is required, and what to run, when auth_state is AUTH_STATE_REQUIRED.
+	// Why auth is required, and what to run, when auth_state is
+	// AUTH_STATE_REQUIRED, or why it is retrying, when AUTH_STATE_RETRYING.
 	AuthDetail string `protobuf:"bytes,6,opt,name=auth_detail,json=authDetail,proto3" json:"auth_detail,omitempty"`
 	// What the policy lets agents do on this account, after the global and
 	// the account's own policy tables. Never the send allowlist.
-	Capabilities  *AccountCapabilities `protobuf:"bytes,7,opt,name=capabilities,proto3" json:"capabilities,omitempty"`
+	Capabilities *AccountCapabilities `protobuf:"bytes,7,opt,name=capabilities,proto3" json:"capabilities,omitempty"`
+	// The earliest chainmail logs in again, when auth_state is
+	// AUTH_STATE_RETRYING.
+	AuthRetryAt   *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=auth_retry_at,json=authRetryAt,proto3" json:"auth_retry_at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -167,6 +177,13 @@ func (x *Account) GetAuthDetail() string {
 func (x *Account) GetCapabilities() *AccountCapabilities {
 	if x != nil {
 		return x.Capabilities
+	}
+	return nil
+}
+
+func (x *Account) GetAuthRetryAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.AuthRetryAt
 	}
 	return nil
 }
@@ -671,7 +688,7 @@ var File_chainmail_v1_account_proto protoreflect.FileDescriptor
 
 const file_chainmail_v1_account_proto_rawDesc = "" +
 	"\n" +
-	"\x1achainmail/v1/account.proto\x12\fchainmail.v1\x1a\x1achainmail/v1/message.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x94\x02\n" +
+	"\x1achainmail/v1/account.proto\x12\fchainmail.v1\x1a\x1achainmail/v1/message.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xd4\x02\n" +
 	"\aAccount\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1a\n" +
 	"\bprovider\x18\x02 \x01(\tR\bprovider\x12\x18\n" +
@@ -682,7 +699,8 @@ const file_chainmail_v1_account_proto_rawDesc = "" +
 	"auth_state\x18\x05 \x01(\x0e2\x17.chainmail.v1.AuthStateR\tauthState\x12\x1f\n" +
 	"\vauth_detail\x18\x06 \x01(\tR\n" +
 	"authDetail\x12E\n" +
-	"\fcapabilities\x18\a \x01(\v2!.chainmail.v1.AccountCapabilitiesR\fcapabilities\"j\n" +
+	"\fcapabilities\x18\a \x01(\v2!.chainmail.v1.AccountCapabilitiesR\fcapabilities\x12>\n" +
+	"\rauth_retry_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\vauthRetryAt\"j\n" +
 	"\x13AccountCapabilities\x12#\n" +
 	"\rallow_expunge\x18\x01 \x01(\bR\fallowExpunge\x12.\n" +
 	"\x13allow_folder_delete\x18\x02 \x01(\bR\x11allowFolderDelete\"\x15\n" +
@@ -711,11 +729,12 @@ const file_chainmail_v1_account_proto_rawDesc = "" +
 	"\tprobed_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\bprobedAt\x12-\n" +
 	"\x05error\x18\x05 \x01(\v2\x17.chainmail.v1.ItemErrorR\x05error\"I\n" +
 	"\x13ProbeLimitsResponse\x122\n" +
-	"\x06limits\x18\x01 \x03(\v2\x1a.chainmail.v1.AccountLimitR\x06limits*S\n" +
+	"\x06limits\x18\x01 \x03(\v2\x1a.chainmail.v1.AccountLimitR\x06limits*l\n" +
 	"\tAuthState\x12\x1a\n" +
 	"\x16AUTH_STATE_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rAUTH_STATE_OK\x10\x01\x12\x17\n" +
-	"\x13AUTH_STATE_REQUIRED\x10\x022\x8f\x02\n" +
+	"\x13AUTH_STATE_REQUIRED\x10\x02\x12\x17\n" +
+	"\x13AUTH_STATE_RETRYING\x10\x032\x8f\x02\n" +
 	"\x0eAccountService\x12U\n" +
 	"\fListAccounts\x12!.chainmail.v1.ListAccountsRequest\x1a\".chainmail.v1.ListAccountsResponse\x12R\n" +
 	"\vTestAccount\x12 .chainmail.v1.TestAccountRequest\x1a!.chainmail.v1.TestAccountResponse\x12R\n" +
@@ -754,23 +773,24 @@ var file_chainmail_v1_account_proto_goTypes = []any{
 var file_chainmail_v1_account_proto_depIdxs = []int32{
 	0,  // 0: chainmail.v1.Account.auth_state:type_name -> chainmail.v1.AuthState
 	2,  // 1: chainmail.v1.Account.capabilities:type_name -> chainmail.v1.AccountCapabilities
-	1,  // 2: chainmail.v1.ListAccountsResponse.accounts:type_name -> chainmail.v1.Account
-	6,  // 3: chainmail.v1.TestAccountResponse.imap:type_name -> chainmail.v1.Check
-	6,  // 4: chainmail.v1.TestAccountResponse.smtp:type_name -> chainmail.v1.Check
-	11, // 5: chainmail.v1.AccountLimit.probed_at:type_name -> google.protobuf.Timestamp
-	12, // 6: chainmail.v1.AccountLimit.error:type_name -> chainmail.v1.ItemError
-	9,  // 7: chainmail.v1.ProbeLimitsResponse.limits:type_name -> chainmail.v1.AccountLimit
-	3,  // 8: chainmail.v1.AccountService.ListAccounts:input_type -> chainmail.v1.ListAccountsRequest
-	5,  // 9: chainmail.v1.AccountService.TestAccount:input_type -> chainmail.v1.TestAccountRequest
-	8,  // 10: chainmail.v1.AccountService.ProbeLimits:input_type -> chainmail.v1.ProbeLimitsRequest
-	4,  // 11: chainmail.v1.AccountService.ListAccounts:output_type -> chainmail.v1.ListAccountsResponse
-	7,  // 12: chainmail.v1.AccountService.TestAccount:output_type -> chainmail.v1.TestAccountResponse
-	10, // 13: chainmail.v1.AccountService.ProbeLimits:output_type -> chainmail.v1.ProbeLimitsResponse
-	11, // [11:14] is the sub-list for method output_type
-	8,  // [8:11] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	11, // 2: chainmail.v1.Account.auth_retry_at:type_name -> google.protobuf.Timestamp
+	1,  // 3: chainmail.v1.ListAccountsResponse.accounts:type_name -> chainmail.v1.Account
+	6,  // 4: chainmail.v1.TestAccountResponse.imap:type_name -> chainmail.v1.Check
+	6,  // 5: chainmail.v1.TestAccountResponse.smtp:type_name -> chainmail.v1.Check
+	11, // 6: chainmail.v1.AccountLimit.probed_at:type_name -> google.protobuf.Timestamp
+	12, // 7: chainmail.v1.AccountLimit.error:type_name -> chainmail.v1.ItemError
+	9,  // 8: chainmail.v1.ProbeLimitsResponse.limits:type_name -> chainmail.v1.AccountLimit
+	3,  // 9: chainmail.v1.AccountService.ListAccounts:input_type -> chainmail.v1.ListAccountsRequest
+	5,  // 10: chainmail.v1.AccountService.TestAccount:input_type -> chainmail.v1.TestAccountRequest
+	8,  // 11: chainmail.v1.AccountService.ProbeLimits:input_type -> chainmail.v1.ProbeLimitsRequest
+	4,  // 12: chainmail.v1.AccountService.ListAccounts:output_type -> chainmail.v1.ListAccountsResponse
+	7,  // 13: chainmail.v1.AccountService.TestAccount:output_type -> chainmail.v1.TestAccountResponse
+	10, // 14: chainmail.v1.AccountService.ProbeLimits:output_type -> chainmail.v1.ProbeLimitsResponse
+	12, // [12:15] is the sub-list for method output_type
+	9,  // [9:12] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_chainmail_v1_account_proto_init() }
