@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/yaklabco/chainmail/internal/auth"
 	"github.com/yaklabco/chainmail/internal/imap"
 	"github.com/yaklabco/chainmail/internal/imap/imapclient"
 	"github.com/yaklabco/chainmail/internal/mailstore"
@@ -33,18 +32,20 @@ func (s *Store) OpenWatch(ctx context.Context, folder string) (mailstore.WatchCo
 	s.pool.holdOutside()
 	s.mu.Unlock()
 	w := &watchConn{s: s, folder: folder, signal: make(chan struct{}, 1)}
-	c, err := s.connectWith(ctx, w.handler(), nil)
+	// A refusal only inferred to be the session limit makes room, as for
+	// a stated one, but records nothing, and the pool gives up its seat
+	// under the login gate, before another dial can take it.
+	var retire []*conn
+	c, err := s.connectWith(ctx, w.handler(), &seatHooks{
+		capped: func() { _, retire = s.pool.softCap(true) },
+	})
 	if err != nil {
 		s.pool.releaseOutside()
-		switch {
-		case errors.Is(err, mailstore.ErrConnLimit):
+		for _, r := range retire {
+			s.pool.logout(r)
+		}
+		if errors.Is(err, mailstore.ErrConnLimit) {
 			s.makeRoomForWatch()
-		case errors.Is(err, auth.ErrSessionLimit):
-			// Only inferred: make room, but record nothing.
-			_, retire := s.pool.softCap(true)
-			for _, r := range retire {
-				s.pool.logout(r)
-			}
 		}
 		return nil, s.watchError(err)
 	}

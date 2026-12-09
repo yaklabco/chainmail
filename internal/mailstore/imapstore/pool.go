@@ -49,10 +49,13 @@ type pool[C pooled] struct {
 	// limits are recorded. softSeats is how many seats the account held
 	// when it was set. A login that gets in and leaves the account holding
 	// more seats than that raises it by one, and it lapses once it reaches
-	// max, so the pool grows back only as seats are shown to be free, and
-	// a table that stays full sees no more refused dials from the pool.
+	// max, so the pool grows back as seats are shown to be free. It also
+	// lapses at softUntil, softLapse after it was last set, so seats other
+	// clients gave up are found again, at the cost of one refused dial
+	// each softLapse while the table stays full.
 	soft      int
 	softSeats int
+	softUntil time.Time
 	open      int // connections dialing, borrowed or idle
 	// dialing counts the connections in open that are still logging in.
 	dialing int
@@ -248,14 +251,26 @@ func (p *pool[C]) shrink() int {
 	return p.max
 }
 
+// softLapse is how long a soft cap lasts after it was last set.
+const softLapse = 30 * time.Minute
+
 // capLocked is how many connections the pool may hold: max, or the soft
-// cap below it. p.mu must be held.
+// cap below it, until it lapses. p.mu must be held.
 func (p *pool[C]) capLocked() int {
+	if p.soft > 0 && !p.opts.now().Before(p.softUntil) {
+		p.soft = 0
+	}
 	if p.soft > 0 {
 		return min(p.max, p.soft)
 	}
 	return p.max
 }
+
+// seatsLocked counts the seats the account holds on the server through
+// this store: pooled connections that have logged in, and connections
+// outside the pool. Connections still dialing or logging out are left
+// out: neither tells whether a seat is free. p.mu must be held.
+func (p *pool[C]) seatsLocked() int { return p.open - p.dialing + p.outside }
 
 // softCap caps the pool at the connections it holds that have logged in
 // (inferred refusal of a pooled dial), or at one fewer, to make room for a
@@ -266,14 +281,17 @@ func (p *pool[C]) softCap(outside bool) (n int, retire []C) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	established := p.open - p.dialing
+	seats := p.seatsLocked()
 	if outside {
 		if established == 0 {
 			return p.capLocked(), nil // nothing of the pool's to give up
 		}
 		established--
+		seats-- // the refused connection still counts as outside
 	}
 	p.soft = min(p.max, max(1, established))
-	p.softSeats = p.slotsLocked() - p.dialing
+	p.softSeats = seats
+	p.softUntil = p.opts.now().Add(softLapse)
 	for p.open-p.dialing > p.soft && len(p.idle) > 0 {
 		e := p.idle[0] // the oldest
 		p.idle = p.idle[1:]
@@ -302,7 +320,7 @@ func (p *pool[C]) loginSucceededLocked() {
 	if p.soft == 0 {
 		return
 	}
-	seats := p.slotsLocked() - p.dialing
+	seats := p.seatsLocked()
 	if seats <= p.softSeats {
 		return
 	}
@@ -344,7 +362,8 @@ func (p *pool[C]) yieldSlot() (n int, retire []C, atCap bool) {
 		target = p.max
 	}
 	if p.soft > 0 {
-		p.soft = max(1, min(p.soft, target))
+		// Dials still logging in hold no seat to give up.
+		p.soft = max(1, min(p.soft, p.open-p.dialing-1))
 	}
 	for p.open > target && len(p.idle) > 0 {
 		e := p.idle[0] // the oldest

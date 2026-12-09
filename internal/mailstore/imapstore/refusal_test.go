@@ -527,23 +527,28 @@ func TestStoreBurstAtAFullSessionTableSendsOneLogin(t *testing.T) {
 			mg.s.release(c)
 		}
 	})
-	borrowBriefly := func() {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
-		defer cancel()
-		if c, err := mg.s.borrow(ctx, "", false); err == nil {
-			mg.s.release(c)
-		}
-	}
+	// Eight calls want a connection at once. Each waits up to two seconds,
+	// long past a dial, for one to come back.
 	var wg sync.WaitGroup
-	for range 3 {
-		wg.Go(borrowBriefly)
+	for range 8 {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			if c, err := mg.s.borrow(ctx, "", false); err == nil {
+				mg.s.release(c)
+			}
+		})
 	}
 	wg.Wait()
 	if n := logins.Load() - 2; n != 1 {
 		t.Errorf("logins the burst sent = %d, want 1", n)
 	}
+	// Background work wants a connection every minute for a day, well
+	// inside the soft cap's lapse, which runs on the store's own clock.
 	for range 24 * 60 {
-		borrowBriefly()
+		if c, err := mg.s.borrowAs(t.Context(), "", false, true); err == nil {
+			mg.s.release(c)
+		}
 		mg.clock.advance(time.Minute)
 	}
 	if st := mg.state(t); st.Required || st.Retrying {
@@ -551,5 +556,73 @@ func TestStoreBurstAtAFullSessionTableSendsOneLogin(t *testing.T) {
 	}
 	if n := logins.Load() - 2; n != 1 {
 		t.Errorf("refused logins over the day = %d, want 1", n)
+	}
+}
+
+// TestPoolSoftCapLapses checks that a soft cap lapses softLapse after it
+// was set, so seats other clients gave up are found again.
+func TestPoolSoftCapLapses(t *testing.T) {
+	t.Parallel()
+	clock := &testClock{t: time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)}
+	p := newTestPool(5, &fakeDialer{}, clock, time.Hour)
+	c, err := p.get(t.Context(), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.put(c)
+	p.mu.Lock()
+	p.open++
+	p.dialing++
+	p.mu.Unlock()
+	p.softCap(false)
+	p.mu.Lock()
+	p.open--
+	p.dialing--
+	p.mu.Unlock()
+	if n := p.size(); n != 1 {
+		t.Fatalf("size = %d, want 1", n)
+	}
+	clock.advance(softLapse - time.Second)
+	if n := p.size(); n != 1 {
+		t.Errorf("size before the lapse = %d, want 1", n)
+	}
+	clock.advance(time.Second)
+	if n := p.size(); n != 5 {
+		t.Errorf("size after the lapse = %d, want 5", n)
+	}
+}
+
+// TestPoolLoginWhileAConnectionLogsOutShowsNoSeat checks that a login that
+// gets in while another connection is still logging out does not raise a
+// soft cap: the seat it took may be the one that connection gave up.
+func TestPoolLoginWhileAConnectionLogsOutShowsNoSeat(t *testing.T) {
+	t.Parallel()
+	p := newTestPool(5, &fakeDialer{}, &testClock{}, time.Hour)
+	var held []*fakeConn
+	for range 2 {
+		c, err := p.get(t.Context(), "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	p.mu.Lock()
+	p.open++
+	p.dialing++
+	p.mu.Unlock()
+	p.softCap(false)
+	p.mu.Lock()
+	p.open--
+	p.dialing--
+	// One held connection starts logging out, and its replacement gets in.
+	p.startLogoutLocked()
+	p.open++
+	p.mu.Unlock()
+	p.loginSucceeded()
+	if n := p.size(); n != 2 {
+		t.Errorf("size = %d, want 2: no new seat was shown", n)
+	}
+	for _, c := range held {
+		p.put(c)
 	}
 }

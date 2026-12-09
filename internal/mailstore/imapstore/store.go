@@ -339,20 +339,36 @@ func (s *Store) release(c *conn) {
 // table, but tells no one and records nothing: the cap rises again as
 // logins get in.
 func (s *Store) dial(ctx context.Context) (*conn, error) {
-	c, err := s.connectWith(ctx, nil, s.pool.roomForDial)
+	var (
+		n      int
+		retire []*conn
+	)
+	c, err := s.connectWith(ctx, nil, &seatHooks{
+		room:   s.pool.roomForDial,
+		capped: func() { n, retire = s.pool.softCap(false) },
+	})
 	switch {
 	case errors.Is(err, errNoSeat):
 		// No login went out; pool.take waits or reports busy.
 	case errors.Is(err, mailstore.ErrConnLimit):
 		s.connLimited(s.pool.shrink())
 	case errors.Is(err, auth.ErrSessionLimit):
-		n, retire := s.pool.softCap(false)
 		for _, r := range retire {
 			s.pool.logout(r)
 		}
 		s.opts.Logger.Info("server refused a login while other sessions are open; pool capped at what it holds", "account", s.acct.Name, "pool", n)
 	}
 	return c, err
+}
+
+// seatHooks tie a dial to the pool's seats, under the login gate, so no
+// other dial of the store logs in between: room runs once the gate is
+// held, and a false answer ends the dial with errNoSeat before the
+// credentials are asked for; capped runs, still under the gate, when the
+// server's refusal is read as its session limit (auth.ErrSessionLimit).
+type seatHooks struct {
+	room   func() bool
+	capped func()
 }
 
 // connLimited logs that the server refused a connection for being over
@@ -396,17 +412,15 @@ var errNoSeat = fmt.Errorf("%w: %w: the pool is at the server's session table", 
 
 // connectWith is connect, with unilateral, when set, hearing what the server
 // reports unprompted. Watch connections pass one.
-//
-// room, when set, runs once the login gate is held, and a false answer
-// ends the dial with errNoSeat before the credentials are asked for.
-func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.UnilateralDataHandler, room func() bool) (*conn, error) {
+// seat, when set, ties the dial to the pool's seats (seatHooks).
+func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.UnilateralDataHandler, seat *seatHooks) (*conn, error) {
 	select {
 	case s.loginGate <- struct{}{}:
 		defer func() { <-s.loginGate }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if room != nil && !room() {
+	if seat != nil && seat.room != nil && !seat.room() {
 		return nil, errNoSeat
 	}
 	creds, err := s.creds.Credentials(ctx, s.acct.Name)
@@ -422,7 +436,11 @@ func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.Unilater
 		sess.release = s.creds.Accepted(s.acct.Name, creds)
 		return newConn(sess, s.opts.CommandTimeout, s.opts.Now), nil
 	case errors.Is(err, auth.ErrRejected):
-		return nil, s.refused(creds, err)
+		err := s.refused(creds, err)
+		if seat != nil && seat.capped != nil && errors.Is(err, auth.ErrSessionLimit) {
+			seat.capped()
+		}
+		return nil, err
 	case isConnLimit(err):
 		return nil, fmt.Errorf("%w: %w: %s refused another connection: %w", mailstore.ErrUnavailable, mailstore.ErrConnLimit, s.acct.Name, err)
 	case ctx.Err() != nil:
