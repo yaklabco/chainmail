@@ -228,12 +228,15 @@ func (c *composeService) claimAndSend(ctx context.Context, job sendJob, entry *a
 // attempt performs one send on a claimed key. It returns the state to
 // settle the key with.
 func (c *composeService) attempt(ctx context.Context, job sendJob, entry *audit.Entry) (*chainmailv1.ComposeResult, idempotency.State, error) {
-	msg, held, conn, err := c.prepare(ctx, job)
+	msg, held, conn, heldRefusal, err := c.prepare(ctx, job)
 	if err != nil {
 		return nil, idempotency.Retryable, err
 	}
 	if held != nil {
-		return c.hold(ctx, job, msg, *held, entry)
+		res, state, err := c.hold(ctx, job, msg, *held, entry)
+		// Only now, with the draft saved, may the refusal park the account.
+		c.noteSMTPRefusal(job.acct, heldRefusal)
+		return res, state, err
 	}
 	entry.Decision = decisionAllowed
 	entry.Targets = append(entry.Targets, msg.MessageID)
@@ -350,17 +353,17 @@ func heldDraft(msg compose.Message) (compose.Message, error) {
 // no connection; the build's error; the dial's error; the end of the
 // caller's ctx; else the message and the connection to send it on. Every
 // result but the last closes a connection that was made, so a cancelled
-// call never reaches Send. An SMTP refusal of the credentials parks them
-// only when the call ends with it: a hold still needs them for IMAP, to
-// save its draft.
-func (c *composeService) prepare(parent context.Context, job sendJob) (compose.Message, *policy.SendDecision, *sender.Conn, error) {
+// call never reaches Send. An SMTP refusal of the credentials that the
+// call does not end with is still told to the auth manager, so a policy
+// that holds every send cannot resend a refused password forever: at once
+// when the build failed, and for a hold through heldRefusal, which the
+// caller reports once the hold has saved its draft, since saving it needs
+// the credentials over IMAP.
+func (c *composeService) prepare(parent context.Context, job sendJob) (msg compose.Message, held *policy.SendDecision, conn *sender.Conn, heldRefusal *smtpRejectedError, err error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	var (
-		msg      compose.Message
-		held     *policy.SendDecision
 		buildErr error
-		conn     *sender.Conn
 		dialErr  error
 		wg       sync.WaitGroup
 	)
@@ -374,13 +377,17 @@ func (c *composeService) prepare(parent context.Context, job sendJob) (compose.M
 		conn, dialErr = c.connect(ctx, job.acct)
 	})
 	wg.Wait()
+	var refused *smtpRejectedError
+	errors.As(dialErr, &refused)
 	if held != nil {
 		c.closeUnused(job.acct, conn)
-		return msg, held, nil, nil
+		return msg, held, nil, refused, nil
 	}
-	err := buildErr
+	err = buildErr
 	if err == nil {
 		err = c.dialOutcome(job.acct, dialErr)
+	} else {
+		c.noteSMTPRefusal(job.acct, refused)
 	}
 	if err == nil {
 		// The build does not watch ctx, so the caller may have gone while
@@ -389,9 +396,19 @@ func (c *composeService) prepare(parent context.Context, job sendJob) (compose.M
 	}
 	if err != nil {
 		c.closeUnused(job.acct, conn)
-		return compose.Message{}, nil, nil, err
+		return compose.Message{}, nil, nil, nil, err
 	}
-	return msg, nil, conn, nil
+	return msg, nil, conn, nil, nil
+}
+
+// noteSMTPRefusal tells the auth manager of an SMTP refusal the call does
+// not end with, if there was one.
+func (c *composeService) noteSMTPRefusal(acct config.ResolvedAccount, refused *smtpRejectedError) {
+	if refused == nil {
+		return
+	}
+	verdict := c.s.auth.RejectedSMTP(acct.Name, refused.creds)
+	c.s.opts.Logger.Debug("SMTP refusal recorded for a call that did not send", "account", acct.Name, "reason", errReason(verdict))
 }
 
 // closeUnused closes a connection prepare made but will not hand on, if it
@@ -448,8 +465,10 @@ func (c *composeService) dialOutcome(acct config.ResolvedAccount, err error) err
 	verdict := c.s.auth.RejectedSMTP(acct.Name, rejected.creds)
 	var retry *auth.RetryError
 	if errors.As(verdict, &retry) {
+		// The dial's error matches auth.ErrRejected, so it is left out of
+		// the chain: nothing may read this as a rejection and park.
 		return api.New(connect.CodeUnavailable, api.ReasonServerUnavailable, api.Detail(toConnectError(retry)).GetHint(),
-			&fixedTextError{msg: "the SMTP server refused credentials that worked before; nothing was sent", err: rejected.err})
+			&fixedTextError{msg: "the SMTP server refused credentials that worked before; nothing was sent", err: retry})
 	}
 	hint := ""
 	if st, serr := c.s.auth.State(acct.Name); serr == nil {

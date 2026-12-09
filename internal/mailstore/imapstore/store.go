@@ -332,11 +332,18 @@ func (s *Store) release(c *conn) {
 }
 
 // dial opens a pooled connection. A refusal for being over the server's
-// connection limit shrinks the pool and tells OnConnLimit.
+// connection limit shrinks the pool and tells OnConnLimit. A refusal only
+// inferred to be the session limit (auth.ErrSessionLimit) shrinks the pool
+// too, so it stops dialing past the server's cap, but tells no one: the
+// smaller pool lasts until the store is rebuilt, and no limit is recorded.
 func (s *Store) dial(ctx context.Context) (*conn, error) {
 	c, err := s.connect(ctx)
-	if errors.Is(err, mailstore.ErrConnLimit) {
+	switch {
+	case errors.Is(err, mailstore.ErrConnLimit):
 		s.connLimited(s.pool.shrink())
+	case errors.Is(err, auth.ErrSessionLimit):
+		n := s.pool.shrink()
+		s.opts.Logger.Info("server refused a login while other sessions are open; pool shrunk until the store is rebuilt", "account", s.acct.Name, "pool", n)
 	}
 	return c, err
 }
@@ -431,8 +438,8 @@ func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.Unilater
 // auth.ErrRejected. A refusal read as the server's session cap leaves the
 // account unavailable, and so does one of a password that logged in
 // before, until its retry. The session cap is only inferred, from the
-// account's other sessions, so it is not mailstore.ErrConnLimit: the pool
-// does not shrink for it and no limit is recorded.
+// account's other sessions, so it is not mailstore.ErrConnLimit and no
+// limit is recorded for it (dial).
 func (s *Store) refused(creds auth.Credentials, err error) error {
 	verdict := s.creds.Rejected(s.acct.Name, creds)
 	// The server's reply, without the auth.ErrRejected that Dial wrapped

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/yaklabco/chainmail/internal/provider"
@@ -40,9 +41,11 @@ const (
 	// went, since an endpoint may answer without checking credentials, so
 	// they never take a retry window and never prove a secret.
 	ProtocolHTTP
-
-	protocols = 2 // the protocols with retry state: IMAP and SMTP
 )
+
+// numProtocols counts the protocols with retry state, IMAP and SMTP. HTTP
+// has none, and would index past it.
+const numProtocols = int(ProtocolHTTP)
 
 func (p Protocol) String() string {
 	switch p {
@@ -102,7 +105,7 @@ type loginState struct {
 	// proven is set once an IMAP or SMTP login with the secret got in.
 	proven bool
 	// retry holds each reporting protocol's retry state.
-	retry [protocols]retryState
+	retry [numProtocols]retryState
 }
 
 // retryState is one protocol's run of refusals since its last login that
@@ -129,18 +132,51 @@ type retryState struct {
 
 func (rs *retryState) retrying() bool { return rs.step > 0 }
 
-// retrying reports whether any protocol is retrying, and the earliest a
-// login of one may go out.
-func (st *loginState) retrying() (time.Time, bool) {
-	var at time.Time
-	found := false
+// retryReport says which protocols are retrying, for State.
+type retryReport struct {
+	// at is the earliest future time a retrying protocol may log in
+	// again, zero when every retrying protocol may already: its next
+	// login, such as the next send, tries again.
+	at     time.Time
+	detail string
+}
+
+// report describes the protocols that are retrying at now, if any.
+func (st *loginState) report(now time.Time) (retryReport, bool) {
+	var r retryReport
+	var parts []string
 	for i := range st.retry {
 		rs := &st.retry[i]
-		if rs.retrying() && (!found || rs.retryAt.Before(at)) {
-			at, found = rs.retryAt, true
+		if !rs.retrying() {
+			continue
 		}
+		name := Protocol(i).label()
+		if rs.retryAt.After(now) {
+			parts = append(parts, name+" next attempt at "+rs.retryAt.UTC().Format("2006-01-02 15:04:05 MST"))
+			if r.at.IsZero() || rs.retryAt.Before(r.at) {
+				r.at = rs.retryAt
+			}
+			continue
+		}
+		parts = append(parts, name+" tries again at its next login")
 	}
-	return at, found
+	if len(parts) == 0 {
+		return retryReport{}, false
+	}
+	r.detail = "the server refused a login that worked before; " + strings.Join(parts, "; ")
+	return r, true
+}
+
+// label is the protocol's name in a state's detail.
+func (p Protocol) label() string {
+	switch p {
+	case ProtocolIMAP:
+		return "IMAP"
+	case ProtocolSMTP:
+		return "SMTP"
+	default:
+		return "HTTP"
+	}
 }
 
 // fingerprint identifies the secret creds log in with, so open sessions
@@ -190,8 +226,10 @@ type admission struct {
 //
 // While proto is retrying, one login goes out per backoff window, across
 // every caller, and the rest get a RetryError without the secret. An HTTP
-// login never takes a window: while any protocol is retrying it gets the
-// RetryError too.
+// login never takes a window: while IMAP is retrying it gets the
+// RetryError too. IMAP retries resolve by themselves, since watches keep
+// logging in. An SMTP retry resolves only at the next send, so it does not
+// hold calendar requests.
 func (m *Manager) admit(ctx context.Context, account string, proto Protocol) (admission, error) {
 	for {
 		adm, wait, err := m.tryAdmit(ctx, account, proto)
@@ -220,8 +258,8 @@ func (m *Manager) tryAdmit(ctx context.Context, account string, proto Protocol) 
 	st := m.loginStateLocked(account)
 	adm := admission{proto: proto, gen: m.accountGen[account]}
 	if proto == ProtocolHTTP {
-		if at, ok := st.retrying(); ok {
-			return admission{}, nil, &RetryError{Account: account, At: at}
+		if rs := &st.retry[ProtocolIMAP]; rs.retrying() {
+			return admission{}, nil, &RetryError{Account: account, At: rs.retryAt}
 		}
 		return adm, nil, nil
 	}
@@ -288,7 +326,9 @@ func (m *Manager) Accepted(account string, creds Credentials) (release func()) {
 			m.logger.Info("login works again", "account", account, "protocol", creds.proto.String(), "refusals", rs.refusals, "windows", rs.windows)
 		}
 		st.proven = true
-		*rs = retryState{attempt: rs.attempt}
+		// The attempt moves on, so a refusal of a login that went out
+		// before this one got in is not counted.
+		*rs = retryState{attempt: rs.attempt + 1}
 	}
 	if creds.proto != ProtocolIMAP {
 		return func() {}
@@ -331,7 +371,8 @@ func (m *Manager) Rejected(account string, creds Credentials) error {
 
 // RejectedSMTP is Rejected for a refusal of SMTP AUTH, of creds
 // SMTPCredentials issued. Open IMAP sessions say nothing about an SMTP
-// server's limits, so it never reads a refusal as a session limit.
+// server's limits, so it never reads a refusal as a session limit, though
+// an open IMAP session of the same secret still proves it.
 func (m *Manager) RejectedSMTP(account string, creds Credentials) error {
 	return m.rejected(account, creds, ProtocolSMTP)
 }
@@ -357,10 +398,12 @@ func (m *Manager) rejected(account string, creds Credentials, proto Protocol) er
 	st := m.loginStateLocked(account)
 	rs := &st.retry[proto]
 	// An open IMAP session with the same secret proves it as well as a
-	// login under this generation would.
+	// login under this generation would. Only an IMAP refusal can be the
+	// IMAP server's session limit.
+	open := m.live[account][fp]
 	live := 0
 	if proto == ProtocolIMAP {
-		live = m.live[account][fp]
+		live = open
 	}
 	switch {
 	case live > 0 && !rs.retrying() && rs.limitStreak < maxLimitStreak:
@@ -368,14 +411,19 @@ func (m *Manager) rejected(account string, creds Credentials, proto Protocol) er
 		m.logger.Info("login refused while other sessions with the same credentials are open; reading it as a session limit",
 			"account", account, "open", live)
 		return ErrSessionLimit
-	case !st.proven && live == 0:
+	case !st.proven && open == 0:
 		m.logger.Warn("server rejected the credentials; the account needs a human",
 			"account", account, "protocol", proto.String(), "proven", false)
 		m.markRequiredLocked(account, hint)
 		return refused
-	case rs.retrying() && creds.attempt != rs.attempt:
-		// A login that went out before a refusal already counted.
-		return &RetryError{Account: account, At: rs.retryAt}
+	case creds.proto == proto && creds.attempt != rs.attempt:
+		// A login that went out before a refusal already counted, or
+		// before a login that got in since.
+		at := rs.retryAt
+		if !rs.retrying() {
+			at = m.now()
+		}
+		return &RetryError{Account: account, At: at}
 	}
 	if rs.retrying() {
 		rs.windows++
@@ -411,11 +459,6 @@ func (m *Manager) rejected(account string, creds Credentials, proto Protocol) er
 // errRefused is the cause of the RejectedError Rejected returns. Callers
 // that hold the server's reply put it in their own RejectedError instead.
 var errRefused = errors.New("the server refused the credentials")
-
-// retryDetail says why account is retrying and when it next tries.
-func retryDetail(at time.Time) string {
-	return "the server refused a login that worked before; next attempt at " + at.UTC().Format("2006-01-02 15:04:05 MST")
-}
 
 // exclusive is a hold on an account's logins: while it is held, only
 // callers with its context get credentials.

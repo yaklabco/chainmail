@@ -477,7 +477,7 @@ func TestPrepareReturnsAHoldAsAResult(t *testing.T) {
 			}
 			built := compose.Message{Raw: []byte("From: me@example.com\r\nSubject: hi\r\n\r\nhi\r\n"), MessageID: "p@example.com", EnvelopeFrom: acct.Address, EnvelopeTo: tt.to}
 			job := sendJob{acct: acct, build: func(context.Context) (compose.Message, error) { return built, nil }}
-			msg, held, conn, err := c.prepare(ctx, job)
+			msg, held, conn, _, err := c.prepare(ctx, job)
 			if conn != nil {
 				t.Errorf("prepare returned a connection: %v", conn)
 			}

@@ -60,7 +60,9 @@ func (a *accountService) list() (*chainmailv1.ListAccountsResponse, error) {
 		case st.Retrying:
 			pb.AuthState = chainmailv1.AuthState_AUTH_STATE_RETRYING
 			pb.AuthDetail = st.Detail
-			pb.AuthRetryAt = timestamppb.New(st.RetryAt)
+			if !st.RetryAt.IsZero() {
+				pb.AuthRetryAt = timestamppb.New(st.RetryAt)
+			}
 		}
 		resp.Accounts = append(resp.Accounts, pb)
 	}

@@ -69,7 +69,8 @@ type State struct {
 	Required bool
 	// Retrying is set while a secret that logged in before is being
 	// tried again after the server refused it. RetryAt is the earliest
-	// the next login may go out.
+	// the next login may go out, or zero when it already may: the next
+	// login, such as the next send, tries again. It is never in the past.
 	Retrying bool
 	RetryAt  time.Time
 	// Detail says why, and what to run, when Required or Retrying is set.
@@ -230,8 +231,8 @@ func (m *Manager) State(account string) (State, error) {
 	if hint, ok := m.requiredHint(account); ok {
 		return State{Required: true, Detail: hint}, nil
 	}
-	if at, ok := m.retryAt(account); ok {
-		return State{Retrying: true, RetryAt: at, Detail: retryDetail(at)}, nil
+	if r, ok := m.retryReport(account); ok {
+		return State{Retrying: true, RetryAt: r.at, Detail: r.detail}, nil
 	}
 	for _, name := range neededSecrets(acct) {
 		_, err := m.store.Get(name)
@@ -539,15 +540,15 @@ func (m *Manager) markRequiredLocked(account, hint string) {
 	m.accountGen[account]++
 }
 
-// retryAt returns when account next tries a login, if it is retrying.
-func (m *Manager) retryAt(account string) (time.Time, bool) {
+// retryReport describes account's retrying protocols, if any.
+func (m *Manager) retryReport(account string) (retryReport, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st, ok := m.logins[account]
 	if !ok {
-		return time.Time{}, false
+		return retryReport{}, false
 	}
-	return st.retrying()
+	return st.report(m.now())
 }
 
 // generation returns account's generation, which Credentials carry.

@@ -2,8 +2,10 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,11 +16,15 @@ import (
 	chainmailv1 "github.com/yaklabco/chainmail/gen/chainmail/v1"
 	"github.com/yaklabco/chainmail/internal/api"
 	"github.com/yaklabco/chainmail/internal/auth"
+	"github.com/yaklabco/chainmail/internal/compose"
+	"github.com/yaklabco/chainmail/internal/config"
 	"github.com/yaklabco/chainmail/internal/imap"
 	"github.com/yaklabco/chainmail/internal/limits"
 	"github.com/yaklabco/chainmail/internal/mailstore/imapstore"
 	"github.com/yaklabco/chainmail/internal/provider"
+	"github.com/yaklabco/chainmail/internal/sender"
 	"github.com/yaklabco/chainmail/internal/testutil/imaptest"
+	"github.com/yaklabco/chainmail/internal/testutil/smtptest"
 	"github.com/yaklabco/chainmail/internal/testutil/tlstest"
 )
 
@@ -116,7 +122,13 @@ func TestProbeAtTheSessionCapDoesNotParkTheAccount(t *testing.T) {
 		_, err := other.ListFolders(loginCtx)
 		listed <- err
 	}()
-	time.Sleep(200 * time.Millisecond)
+	// Without the hold, the other login meets the full table and fails
+	// at once. With it, the login waits, and sends nothing.
+	select {
+	case err := <-listed:
+		t.Fatalf("a login during the hold returned %v before the probe let go, want it to wait", err)
+	case <-time.After(2 * time.Second):
+	}
 	if n := logins.Load() - before; n != 0 {
 		t.Errorf("%d logins reached the server while the probe held the full table, want 0", n)
 	}
@@ -206,6 +218,10 @@ func TestAccountsListShowsRetrying(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.auth.Accepted("host", creds)()
+	// A later login, after the one that got in, is refused.
+	if creds, err = s.auth.Credentials(ctx, "host"); err != nil {
+		t.Fatal(err)
+	}
 	var retry *auth.RetryError
 	if err := s.auth.Rejected("host", creds); !errors.As(err, &retry) {
 		t.Fatalf("Rejected = %v, want a RetryError", err)
@@ -231,5 +247,125 @@ func TestAccountsListShowsRetrying(t *testing.T) {
 	d := api.Detail(toConnectError(err))
 	if d.GetReason() != api.ReasonServerUnavailable || d.GetHint() == "" {
 		t.Errorf("detail = %v, want SERVER_UNAVAILABLE with a hint", d)
+	}
+}
+
+// composeConfig is an account whose IMAP and SMTP servers run in the test,
+// with sends to example.net allowed.
+func composeConfig(imapPort, smtpPort int) string {
+	return fmt.Sprintf(`
+[accounts.local]
+provider = "custom"
+address = "me@example.test"
+imap = { host = "127.0.0.1", port = %d, security = "tls" }
+smtp = { host = "127.0.0.1", port = %d, security = "starttls" }
+
+[policy]
+send_allow = ["*@example.net"]
+`, imapPort, smtpPort)
+}
+
+// sendJobTo is a send of a short message to to, under key.
+func sendJobTo(acct config.ResolvedAccount, key, to string) sendJob {
+	msgID := key + "@example.test"
+	raw := "From: me@example.test\r\nTo: " + to + "\r\nSubject: hi\r\nMessage-ID: <" + msgID + ">\r\n\r\nhi\r\n"
+	return sendJob{
+		acct: acct, key: key, hash: sha256.Sum256([]byte(key)), action: "send",
+		caller: caller{uid: 1, client: "test"},
+		build: func(context.Context) (compose.Message, error) {
+			return compose.Message{Raw: []byte(raw), MessageID: msgID, EnvelopeFrom: acct.Address, EnvelopeTo: []string{to}}, nil
+		},
+	}
+}
+
+// TestASendGetsThroughWhileIMAPRetries checks that SMTP keeps a retry state
+// of its own: while IMAP waits to retry a refused password, a send still
+// logs in to SMTP, and its success does not end the IMAP retry.
+func TestASendGetsThroughWhileIMAPRetries(t *testing.T) {
+	t.Parallel()
+	const user, password = "me@example.test", "pw"
+	ca := tlstest.New(t)
+	imapEP := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{Username: user, Password: password, Folders: []string{"Sent"}})
+	smtpSrv := smtptest.StartWith(t, ca, provider.SecurityStartTLS, smtptest.Options{}, smtptest.User{Username: user, Password: password})
+	s, _ := newTestServerOptions(t, composeConfig(imapEP.Port, smtpSrv.Endpoint().Port), Options{RootCAs: ca.Pool})
+	t.Cleanup(s.drain)
+	ctx := peerContext(t.Context())
+	if err := setSecretDirect(ctx, s, auth.PasswordSecret("local"), []byte(password)); err != nil {
+		t.Fatal(err)
+	}
+	proven, err := s.auth.Credentials(ctx, "local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.auth.Accepted("local", proven)()
+	refused, err := s.auth.Credentials(ctx, "local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retry *auth.RetryError
+	if err := s.auth.Rejected("local", refused); !errors.As(err, &retry) {
+		t.Fatalf("Rejected = %v, want IMAP retrying", err)
+	}
+	acct := mustAccount(t, s, "local")
+	res, err := newComposeService(s).run(ctx, sendJobTo(acct, "while-imap-retries", "you@example.net"))
+	if err != nil || res.GetSent() == nil {
+		t.Fatalf("send while IMAP retries = %+v, %v, want it sent", res, err)
+	}
+	if n := len(smtpSrv.Messages()); n != 1 {
+		t.Errorf("SMTP got %d messages, want 1", n)
+	}
+	st, err := s.auth.State("local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Retrying || !st.RetryAt.Equal(retry.At) {
+		t.Errorf("State = %+v, want IMAP still retrying at %v: an SMTP success does not end it", st, retry.At)
+	}
+}
+
+// TestAHeldSendStillRecordsItsSMTPRefusal covers a send the policy holds
+// while the SMTP server refuses the password: the hold wins and saves its
+// draft, and the refusal is still counted, so a policy that holds every
+// send cannot resend a refused password to SMTP forever.
+func TestAHeldSendStillRecordsItsSMTPRefusal(t *testing.T) {
+	t.Parallel()
+	const user, password = "me@example.test", "pw"
+	ca := tlstest.New(t)
+	imapEP := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{Username: user, Password: password, Folders: []string{"Drafts"}})
+	smtpSrv := smtptest.StartWith(t, ca, provider.SecurityStartTLS, smtptest.Options{}, smtptest.User{Username: user, Password: "not-" + password})
+	s, _ := newTestServerOptions(t, composeConfig(imapEP.Port, smtpSrv.Endpoint().Port), Options{RootCAs: ca.Pool})
+	t.Cleanup(s.drain)
+	ctx := peerContext(t.Context())
+	if err := setSecretDirect(ctx, s, auth.PasswordSecret("local"), []byte(password)); err != nil {
+		t.Fatal(err)
+	}
+	acct := mustAccount(t, s, "local")
+	c := newComposeService(s)
+	dialed := make(chan struct{})
+	c.dial = func(ctx context.Context, ep provider.Endpoint, creds auth.Credentials, opts sender.DialOptions) (*sender.Conn, error) {
+		defer close(dialed)
+		return sender.Dial(ctx, ep, creds, opts)
+	}
+	job := sendJobTo(acct, "held-refused", "you@blocked.invalid")
+	build := job.build
+	job.build = func(ctx context.Context) (compose.Message, error) {
+		<-dialed // the dial has been refused before the hold decides
+		return build(ctx)
+	}
+	res, err := c.run(ctx, job)
+	if err != nil || res.GetHeld() == nil {
+		t.Fatalf("run = %+v, %v, want held", res, err)
+	}
+	st, err := s.auth.State("local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Saving the draft proved the password over IMAP, so the SMTP refusal
+	// starts an SMTP retry rather than parking the account.
+	if st.Required || !st.Retrying || !strings.Contains(st.Detail, "SMTP") {
+		t.Errorf("State = %+v, want SMTP retrying: the held send's refusal is counted", st)
+	}
+	if _, err := s.auth.SMTPCredentials(ctx, "local"); !errors.Is(err, auth.ErrRetrying) {
+		t.Errorf("SMTPCredentials after the held send = %v, want ErrRetrying", err)
 	}
 }

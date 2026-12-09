@@ -254,10 +254,10 @@ func TestStoreProbeAtTheSessionCapIsALimit(t *testing.T) {
 	}
 }
 
-// TestStorePoolGrowthAtTheSessionCapKeepsThePool checks that a refusal
-// only inferred to be the session cap leaves the pool's size alone, as it
-// would a limit the server stated.
-func TestStorePoolGrowthAtTheSessionCapKeepsThePool(t *testing.T) {
+// TestStorePoolGrowthAtTheSessionCapShrinksThePoolInMemory checks that a
+// refusal only inferred to be the session cap shrinks the pool, so it
+// stops dialing past the table, without being a stated connection limit.
+func TestStorePoolGrowthAtTheSessionCapShrinksThePoolInMemory(t *testing.T) {
 	t.Parallel()
 	ca := tlstest.New(t)
 	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
@@ -279,8 +279,8 @@ func TestStorePoolGrowthAtTheSessionCapKeepsThePool(t *testing.T) {
 	for _, c := range held {
 		mg.s.release(c)
 	}
-	if n := mg.s.PoolSize(); n != 4 {
-		t.Errorf("pool size = %d, want 4: an inferred limit does not shrink the pool", n)
+	if n := mg.s.PoolSize(); n != 3 {
+		t.Errorf("pool size = %d, want 3 after one inferred limit", n)
 	}
 	if st := mg.state(t); st.Required || st.Retrying {
 		t.Errorf("State = %+v, want ok", st)
@@ -329,3 +329,52 @@ func TestStoreConcurrentCallersSendOneRetry(t *testing.T) {
 		t.Errorf("logins = %d, want 1: one retry per window", n)
 	}
 }
+
+// TestStoreAtAFullSessionTableDoesNotParkAWorkingPassword covers a server
+// whose session table is full of the account's own sessions, such as when
+// other mail clients take seats the stored cap left room for: the pool
+// keeps trying to grow, and every dial past the table is refused with a
+// bare NO. The pool must stop dialing past it, and the password, which
+// works, must never park, however long the load lasts.
+func TestStoreAtAFullSessionTableDoesNotParkAWorkingPassword(t *testing.T) {
+	t.Parallel()
+	var logins atomic.Int32
+	ca := tlstest.New(t)
+	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
+		Username: "host@example.test", Password: "pw", MaxConns: 2, LimitError: bareNO, Logins: &logins,
+	})
+	mg := newManaged(t, ca, ep, "pw", Options{PoolSize: 4})
+	var held []*conn
+	for range 2 {
+		c, err := mg.s.borrow(t.Context(), "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	t.Cleanup(func() {
+		for _, c := range held {
+			mg.s.release(c)
+		}
+	})
+	// Background work wants a third connection every minute for a day.
+	for range 24 * 60 {
+		if c, err := mg.s.borrowAs(t.Context(), "", false, true); err == nil {
+			mg.s.release(c)
+		}
+		mg.clock.advance(time.Minute)
+	}
+	if st := mg.state(t); st.Required {
+		t.Fatalf("State = %+v, want not parked: the password works", st)
+	}
+	if n := logins.Load() - 2; n > maxInferredRefusals {
+		t.Errorf("refused logins = %d, want at most %d: the pool stops dialing past the table", n, maxInferredRefusals)
+	}
+	if n := mg.s.PoolSize(); n != 2 {
+		t.Errorf("pool size = %d, want 2, the table's size", n)
+	}
+}
+
+// maxInferredRefusals is how many refusals the full-table test allows:
+// one per pool slot above the table.
+const maxInferredRefusals = 2
