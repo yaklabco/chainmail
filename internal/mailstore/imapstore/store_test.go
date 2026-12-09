@@ -52,6 +52,10 @@ func (f *fixedCreds) Credentials(_ context.Context, account string) (auth.Creden
 
 func (f *fixedCreds) Accepted(string, auth.Credentials) func() { return func() {} }
 
+func (f *fixedCreds) RejectedProbe(account string, creds auth.Credentials) error {
+	return f.Rejected(account, creds)
+}
+
 func (f *fixedCreds) Rejected(account string, _ auth.Credentials) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

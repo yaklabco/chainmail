@@ -77,6 +77,11 @@ smtp = { host = "127.0.0.1", port = 1, security = "tls" }
 	if opts.Backoff == nil {
 		opts.Backoff = noBackoff
 	}
+	if opts.Now == nil {
+		// The store runs on the test's clock too, so the pool's soft cap
+		// lapses as the simulated time passes.
+		opts.Now = clock.now
+	}
 	s := New(acct, m, opts)
 	t.Cleanup(func() { _ = s.Close() })
 	return managed{s: s, m: m, clock: clock}
@@ -371,8 +376,8 @@ func TestStoreAtAFullSessionTableDoesNotParkAWorkingPassword(t *testing.T) {
 	if st := mg.state(t); st.Required || st.Retrying {
 		t.Fatalf("State = %+v, want ok: the password works", st)
 	}
-	if n := logins.Load() - 2; n != 1 {
-		t.Errorf("refused logins = %d, want 1: the pool stops dialing past the table", n)
+	if n := logins.Load() - 2; n > refusalsInADay {
+		t.Errorf("refused logins = %d, want at most %d: the pool stops dialing past the table, but for backed-off probes", n, refusalsInADay)
 	}
 	if n := mg.s.PoolSize(); n != 2 {
 		t.Errorf("pool size = %d, want 2, the table's size", n)
@@ -448,7 +453,7 @@ func TestPoolSoftCapLeavesTheStatedCapAndRecovers(t *testing.T) {
 	p.open++
 	p.dialing++
 	p.mu.Unlock()
-	if n, _ := p.softCap(false); n != 3 {
+	if n, _ := p.softCap(false, false); n != 3 {
 		t.Fatalf("soft cap = %d, want 3, what the pool held", n)
 	}
 	p.mu.Lock()
@@ -479,10 +484,10 @@ func TestPoolSoftCapLeavesTheStatedCapAndRecovers(t *testing.T) {
 		t.Errorf("size after a login got in = %d, want 4: the soft cap reached the stated one and lapsed", n)
 	}
 	p.mu.Lock()
-	soft := p.soft
+	on := p.softOn
 	p.mu.Unlock()
-	if soft != 0 {
-		t.Errorf("soft cap = %d, want lifted", soft)
+	if on {
+		t.Error("soft cap still on, want lifted")
 	}
 	for _, c := range held {
 		p.put(c)
@@ -543,8 +548,8 @@ func TestStoreBurstAtAFullSessionTableSendsOneLogin(t *testing.T) {
 	if n := logins.Load() - 2; n != 1 {
 		t.Errorf("logins the burst sent = %d, want 1", n)
 	}
-	// Background work wants a connection every minute for a day, well
-	// inside the soft cap's lapse, which runs on the store's own clock.
+	// Background work wants a connection every minute for a day. The soft
+	// cap lapses on the store's clock, the test's.
 	for range 24 * 60 {
 		if c, err := mg.s.borrowAs(t.Context(), "", false, true); err == nil {
 			mg.s.release(c)
@@ -554,8 +559,8 @@ func TestStoreBurstAtAFullSessionTableSendsOneLogin(t *testing.T) {
 	if st := mg.state(t); st.Required || st.Retrying {
 		t.Fatalf("State = %+v, want ok: the password works", st)
 	}
-	if n := logins.Load() - 2; n != 1 {
-		t.Errorf("refused logins over the day = %d, want 1", n)
+	if n := logins.Load() - 2; n > refusalsInADay {
+		t.Errorf("refused logins over the day = %d, want at most %d", n, refusalsInADay)
 	}
 }
 
@@ -574,7 +579,7 @@ func TestPoolSoftCapLapses(t *testing.T) {
 	p.open++
 	p.dialing++
 	p.mu.Unlock()
-	p.softCap(false)
+	p.softCap(false, false)
 	p.mu.Lock()
 	p.open--
 	p.dialing--
@@ -610,7 +615,7 @@ func TestPoolLoginWhileAConnectionLogsOutShowsNoSeat(t *testing.T) {
 	p.open++
 	p.dialing++
 	p.mu.Unlock()
-	p.softCap(false)
+	p.softCap(false, false)
 	p.mu.Lock()
 	p.open--
 	p.dialing--
@@ -624,5 +629,91 @@ func TestPoolLoginWhileAConnectionLogsOutShowsNoSeat(t *testing.T) {
 	}
 	for _, c := range held {
 		p.put(c)
+	}
+}
+
+// refusalsInADay is the most refused logins a day at a table that stays
+// full of the account's own sessions: the first, then one growth probe
+// per lapse, the lapse doubling from 30 minutes (30m, 1h, 2h, 4h, 8h).
+const refusalsInADay = 6
+
+// TestPoolSoftCapWithNothingHeldAllowsNoDial covers a table full of
+// sessions outside the pool, such as watches: the pool held nothing when
+// its dial was refused, so it dials nothing more until the cap lapses.
+func TestPoolSoftCapWithNothingHeldAllowsNoDial(t *testing.T) {
+	t.Parallel()
+	clock := &testClock{t: time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)}
+	p := newTestPool(5, &fakeDialer{}, clock, time.Hour)
+	p.mu.Lock()
+	p.open++
+	p.dialing++
+	p.mu.Unlock()
+	p.softCap(false, false)
+	p.mu.Lock()
+	p.open--
+	p.dialing--
+	p.mu.Unlock()
+	if n := p.size(); n != 0 {
+		t.Errorf("size = %d, want 0", n)
+	}
+	if p.roomForDial() {
+		t.Error("roomForDial = true with a cap of 0")
+	}
+	if _, err := p.tryGet(t.Context(), "", false); !errors.Is(err, mailstore.ErrBusy) {
+		t.Errorf("tryGet = %v, want ErrBusy: nothing may dial", err)
+	}
+	clock.advance(softLapse)
+	if p.probeDial() {
+		t.Error("probeDial = true with nothing held: the dial is not a growth probe")
+	}
+}
+
+// TestPoolRefusedProbesBackOff checks that each refused growth probe
+// doubles the next lapse, up to maxSoftLapse, and that a probe that gets
+// in lifts the cap.
+func TestPoolRefusedProbesBackOff(t *testing.T) {
+	t.Parallel()
+	clock := &testClock{t: time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)}
+	p := newTestPool(5, &fakeDialer{}, clock, 100*time.Hour)
+	c, err := p.get(t.Context(), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.put(c)
+	refuse := func(probe bool) {
+		p.mu.Lock()
+		p.open++
+		p.dialing++
+		p.mu.Unlock()
+		p.softCap(false, probe)
+		p.mu.Lock()
+		p.open--
+		p.dialing--
+		p.mu.Unlock()
+	}
+	refuse(false)
+	want := softLapse
+	for range 8 {
+		clock.advance(want - time.Second)
+		if p.probeDial() || p.size() != 1 {
+			t.Fatalf("cap lapsed before %v", want)
+		}
+		clock.advance(time.Second)
+		if p.size() != 5 || !p.probeDial() {
+			t.Fatalf("after %v: size %d, probe %t, want the cap lapsed and the next dial a probe", want, p.size(), p.probeDial())
+		}
+		refuse(true)
+		want = min(want*2, maxSoftLapse)
+	}
+	clock.advance(maxSoftLapse)
+	// A probe that gets in shows the table had room.
+	p.mu.Lock()
+	p.open++
+	p.loginSucceededLocked()
+	p.open--
+	on, lapsed := p.softOn, p.lapsed
+	p.mu.Unlock()
+	if on || lapsed || p.probeDial() {
+		t.Errorf("after a probe got in: soft cap on %t, lapsed %t, want both off", on, lapsed)
 	}
 }

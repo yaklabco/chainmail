@@ -35,6 +35,11 @@ type Credentialer interface {
 	// auth.ErrSessionLimit when the server seems over its session cap, or an
 	// *auth.RetryError when the account tries again later.
 	Rejected(account string, creds auth.Credentials) error
+	// RejectedProbe is Rejected for a pooled dial that only grew past a
+	// session table the pool met before (pool.probeDial): while sessions
+	// of the secret are open, its refusal is the table, and is counted
+	// nowhere.
+	RejectedProbe(account string, creds auth.Credentials) error
 }
 
 // Options tune a Store. The zero value gives the spec's values.
@@ -342,10 +347,18 @@ func (s *Store) dial(ctx context.Context) (*conn, error) {
 	var (
 		n      int
 		retire []*conn
+		probe  bool
 	)
 	c, err := s.connectWith(ctx, nil, &seatHooks{
-		room:   s.pool.roomForDial,
-		capped: func() { n, retire = s.pool.softCap(false) },
+		room: func() bool {
+			if !s.pool.roomForDial() {
+				return false
+			}
+			probe = s.pool.probeDial()
+			return true
+		},
+		probe:  func() bool { return probe },
+		capped: func() { n, retire = s.pool.softCap(false, probe) },
 	})
 	switch {
 	case errors.Is(err, errNoSeat):
@@ -364,10 +377,12 @@ func (s *Store) dial(ctx context.Context) (*conn, error) {
 // seatHooks tie a dial to the pool's seats, under the login gate, so no
 // other dial of the store logs in between: room runs once the gate is
 // held, and a false answer ends the dial with errNoSeat before the
-// credentials are asked for; capped runs, still under the gate, when the
-// server's refusal is read as its session limit (auth.ErrSessionLimit).
+// credentials are asked for; probe says the dial is a growth probe, whose
+// refusal goes to RejectedProbe; capped runs, still under the gate, when
+// the server's refusal is read as its session limit (auth.ErrSessionLimit).
 type seatHooks struct {
 	room   func() bool
+	probe  func() bool
 	capped func()
 }
 
@@ -436,7 +451,7 @@ func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.Unilater
 		sess.release = s.creds.Accepted(s.acct.Name, creds)
 		return newConn(sess, s.opts.CommandTimeout, s.opts.Now), nil
 	case errors.Is(err, auth.ErrRejected):
-		err := s.refused(creds, err)
+		err := s.refused(creds, err, seat != nil && seat.probe != nil && seat.probe())
 		if seat != nil && seat.capped != nil && errors.Is(err, auth.ErrSessionLimit) {
 			seat.capped()
 		}
@@ -476,8 +491,20 @@ func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.Unilater
 // before, until its retry. The session cap is only inferred, from the
 // account's other sessions, so it is not mailstore.ErrConnLimit and no
 // limit is recorded for it (dial).
-func (s *Store) refused(creds auth.Credentials, err error) error {
-	verdict := s.creds.Rejected(s.acct.Name, creds)
+//
+// probe says the dial was a growth probe, whose refusal RejectedProbe
+// weighs instead.
+func (s *Store) refused(creds auth.Credentials, err error, probe bool) error {
+	verdict := s.creds.Rejected
+	if probe {
+		verdict = s.creds.RejectedProbe
+	}
+	return s.verdictError(verdict(s.acct.Name, creds), err)
+}
+
+// verdictError is the error a refused login ends with, given what the
+// Credentialer made of the refusal.
+func (s *Store) verdictError(verdict, err error) error {
 	// The server's reply, without the auth.ErrRejected that Dial wrapped
 	// it in, for the errors that must not match it.
 	reply := errLogin

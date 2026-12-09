@@ -581,14 +581,28 @@ func TestCalendarRequestsNeverTakeTheRetryWindow(t *testing.T) {
 	if n := hits.Load(); n != 0 {
 		t.Errorf("calendar server got %d requests before IMAP's window, want 0", n)
 	}
+	// The window opens, but no IMAP login has used it yet: calendar
+	// requests still wait, since only an IMAP login reports how it went.
 	f.clock.Advance(2 * time.Minute)
 	resp, err := c.Get(srv.URL)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	var retry *auth.RetryError
+	if !errors.As(err, &retry) || retry.At.Before(f.clock.Now()) {
+		t.Fatalf("calendar request with IMAP's window open = %v, want a RetryError naming no past time", err)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("calendar server got %d requests while IMAP retried, want 0", n)
+	}
+	// The request did not take the window: it is still there for mail,
+	// and once an IMAP login gets in, calendar requests go on.
+	f.m.Accepted("host", f.credentials(t, "host"))()
+	resp, err = c.Get(srv.URL)
 	if err != nil {
-		t.Fatalf("calendar request once IMAP's window is open = %v, want it sent", err)
+		t.Fatalf("calendar request after IMAP got in = %v, want it sent", err)
 	}
 	_ = resp.Body.Close()
-	// The request did not take the window: it is still there for mail.
-	f.credentials(t, "host")
 }
 
 // TestCalendarSuccessProvesNothing checks that a calendar request that
@@ -860,5 +874,64 @@ func TestStateRetryAtIsZeroWhenAProtocolMayAlreadyRetry(t *testing.T) {
 	}
 	if !st.Retrying || !st.RetryAt.IsZero() || !strings.Contains(st.Detail, "IMAP tries again at its next login") || !strings.Contains(st.Detail, "SMTP next attempt at") {
 		t.Errorf("State = %+v, want retrying, no time, and a detail for each protocol", st)
+	}
+}
+
+// TestGrowthProbeRefusalsCountNowhere checks that a growth probe refused
+// while sessions of the secret are open is the session table: it does not
+// move the limit streak or start a retry, however often it happens.
+func TestGrowthProbeRefusalsCountNowhere(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "pw")
+	release := f.m.Accepted("host", f.credentials(t, "host"))
+	for range 50 {
+		if err := f.m.RejectedProbe("host", f.credentials(t, "host")); !errors.Is(err, auth.ErrSessionLimit) || errors.Is(err, auth.ErrRetrying) {
+			t.Fatalf("RejectedProbe = %v, want ErrSessionLimit alone", err)
+		}
+	}
+	requireState(t, f, "host", auth.State{})
+	// The streak is untouched: an ordinary refusal is still the first.
+	if err := f.m.Rejected("host", f.credentials(t, "host")); !errors.Is(err, auth.ErrSessionLimit) || errors.Is(err, auth.ErrRetrying) {
+		t.Errorf("Rejected after the probes = %v, want the streak's first ErrSessionLimit", err)
+	}
+	release()
+	// With no session open, a probe's refusal is an ordinary one.
+	requireRetrying(t, f.m.RejectedProbe("host", f.credentials(t, "host")), f.clock.Now().Add(2*time.Minute))
+}
+
+// TestTheProbeHoldLeavesSMTPAndCalendarAlone checks that Exclusive holds
+// only IMAP logins: the probe fills only the IMAP server's table.
+func TestTheProbeHoldLeavesSMTPAndCalendarAlone(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	t.Cleanup(srv.Close)
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "pw")
+	_, end, err := f.m.Exclusive(t.Context(), "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := f.m.SMTPCredentials(ctx, "host"); err != nil {
+		t.Errorf("SMTPCredentials during the hold = %v, want credentials at once", err)
+	}
+	c, err := f.m.HTTPClient("host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("calendar request during the hold = %v, want it sent", err)
+	}
+	_ = resp.Body.Close()
+	if _, err := f.m.Credentials(ctx, "host"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("IMAP Credentials during the hold = %v, want it held until the deadline", err)
 	}
 }

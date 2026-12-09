@@ -241,9 +241,10 @@ type admission struct {
 // While proto is retrying, one login goes out per backoff window, across
 // every caller, and the rest get a RetryError without the secret. An HTTP
 // login never takes a window: while IMAP is retrying it gets the
-// RetryError too, until IMAP's window opens: if nothing logs in over IMAP
-// then, calendar requests go on rather than wait for it. An SMTP retry
-// resolves only at the next send, so it does not hold calendar requests.
+// RetryError too, for the whole retry, until an IMAP login reports how it
+// went: a calendar server never reports a refusal, so it would otherwise
+// resend a revoked password at every poll. An SMTP retry resolves only at
+// the next send, so it does not hold calendar requests.
 func (m *Manager) admit(ctx context.Context, account string, proto Protocol) (admission, error) {
 	for {
 		adm, wait, err := m.tryAdmit(ctx, account, proto)
@@ -266,14 +267,19 @@ func (m *Manager) tryAdmit(ctx context.Context, account string, proto Protocol) 
 	if hint, ok := m.required[account]; ok {
 		return admission{}, nil, &RequiredError{Account: account, Hint: hint}
 	}
-	if cur := m.exclusive[account]; cur != nil && ctx.Value(exclusiveKey{}) != cur {
+	// The probe fills only the IMAP server's session table, so the hold
+	// leaves SMTP and calendar logins alone.
+	if cur := m.exclusive[account]; proto == ProtocolIMAP && cur != nil && ctx.Value(exclusiveKey{}) != cur {
 		return admission{}, cur.done, nil
 	}
 	st := m.loginStateLocked(account)
 	adm := admission{proto: proto, gen: m.accountGen[account]}
 	if proto == ProtocolHTTP {
-		if rs := &st.retry[ProtocolIMAP]; rs.retrying() && m.now().Before(rs.retryAt) {
-			return admission{}, nil, &RetryError{Account: account, At: rs.retryAt}
+		if rs := &st.retry[ProtocolIMAP]; rs.retrying() {
+			// The window may be open, waiting for an IMAP login: the
+			// request still waits for that login, since a calendar never
+			// reports how its own went.
+			return admission{}, nil, &RetryError{Account: account, At: maxTime(rs.retryAt, m.now())}
 		}
 		return adm, nil, nil
 	}
@@ -383,6 +389,26 @@ func (m *Manager) Rejected(account string, creds Credentials) error {
 	return m.rejected(account, creds, ProtocolIMAP)
 }
 
+// RejectedProbe is Rejected for a pooled dial that only grew past a
+// session table the pool met before. While IMAP sessions of the same
+// secret are open, its refusal is the table, not the secret: it returns
+// ErrSessionLimit and counts nowhere, neither towards the limit streak nor
+// a retry. With no such session open, it is Rejected. The pool backs its
+// probes off (pool.lapseLocked), so they stay few.
+func (m *Manager) RejectedProbe(account string, creds Credentials) error {
+	fp := m.fingerprintOf(creds)
+	m.mu.Lock()
+	live := m.live[account][fp]
+	current := m.accountGen[account] == creds.gen
+	m.mu.Unlock()
+	if current && live > 0 {
+		m.logger.Info("growth probe refused while sessions with the same credentials are open; reading it as the session table",
+			"account", account, "open", live)
+		return ErrSessionLimit
+	}
+	return m.Rejected(account, creds)
+}
+
 // RejectedSMTP is Rejected for a refusal of SMTP AUTH, of creds
 // SMTPCredentials issued. Open IMAP sessions say nothing about an SMTP
 // server's limits, so it never reads a refusal as a session limit, though
@@ -480,9 +506,10 @@ type exclusive struct{ done chan struct{} }
 
 type exclusiveKey struct{}
 
-// Exclusive gives ctx sole use of account's logins until end is called:
-// Credentials for the account with any other context, over any protocol,
-// waits until then, or until that context ends. The connection-limit probe
+// Exclusive gives ctx sole use of account's IMAP logins until end is
+// called: Credentials for the account with any other context waits until
+// then, or until that context ends. SMTP and calendar logins go on: the
+// probe fills only the IMAP server's session table. The connection-limit probe
 // takes it, for the few seconds it dials, so no other login of the account
 // meets the server's session table the probe fills, and none is refused
 // for it. A second Exclusive for the account waits for the first to end.
@@ -516,4 +543,11 @@ func (m *Manager) Exclusive(ctx context.Context, account string) (context.Contex
 		close(ex.done)
 	}
 	return context.WithValue(ctx, exclusiveKey{}, ex), end, nil
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }

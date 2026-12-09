@@ -37,7 +37,7 @@ func (s *Store) OpenWatch(ctx context.Context, folder string) (mailstore.WatchCo
 	// under the login gate, before another dial can take it.
 	var retire []*conn
 	c, err := s.connectWith(ctx, w.handler(), &seatHooks{
-		capped: func() { _, retire = s.pool.softCap(true) },
+		capped: func() { _, retire = s.pool.softCap(true, false) },
 	})
 	if err != nil {
 		s.pool.releaseOutside()

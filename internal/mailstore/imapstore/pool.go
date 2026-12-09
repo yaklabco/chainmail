@@ -42,21 +42,29 @@ type pool[C pooled] struct {
 
 	mu  sync.Mutex
 	max int
-	// soft, when above zero, caps the pool below max: the server refused
-	// a login while the pool held soft connections, a limit inferred from
-	// the account's open sessions rather than stated by the server
-	// (auth.ErrSessionLimit). It never changes max, from which stated
-	// limits are recorded. softSeats is how many seats the account held
-	// when it was set. A login that gets in and leaves the account holding
-	// more seats than that raises it by one, and it lapses once it reaches
-	// max, so the pool grows back as seats are shown to be free. It also
-	// lapses at softUntil, softLapse after it was last set, so seats other
-	// clients gave up are found again, at the cost of one refused dial
-	// each softLapse while the table stays full.
-	soft      int
-	softSeats int
-	softUntil time.Time
-	open      int // connections dialing, borrowed or idle
+	// soft, while softOn, caps the pool below max, at zero or more: the
+	// server refused a login while the pool held soft connections, a limit
+	// inferred from the account's open sessions rather than stated by the
+	// server (auth.ErrSessionLimit). It never changes max, from which
+	// stated limits are recorded. softSeats is how many seats the account
+	// held when it was set. A login that gets in and leaves the account
+	// holding more seats than that raises it by one, and it lifts once it
+	// reaches max, so the pool grows back as seats are shown to be free.
+	//
+	// It also lapses at softUntil, so seats other clients gave up are
+	// found again. After a lapse, lapsed marks the pool's next dial a
+	// growth probe while the pool holds connections that logged in: the
+	// table may still be full of them, so its refusal is the table, not
+	// the password, and is counted nowhere (probeDial). Each refused probe
+	// doubles the next lapse, from softLapse up to maxSoftLapse, and a
+	// login that shows a seat starts it over.
+	soft          int
+	softOn        bool
+	softSeats     int
+	softUntil     time.Time
+	lapsed        bool
+	refusedProbes int
+	open          int // connections dialing, borrowed or idle
 	// dialing counts the connections in open that are still logging in.
 	dialing int
 	// closing are connections taken off open that are still logging out.
@@ -251,19 +259,31 @@ func (p *pool[C]) shrink() int {
 	return p.max
 }
 
-// softLapse is how long a soft cap lasts after it was last set.
-const softLapse = 30 * time.Minute
+// softLapse is how long a soft cap first lasts after it was set, and
+// maxSoftLapse the longest refused growth probes stretch it to.
+const (
+	softLapse    = 30 * time.Minute
+	maxSoftLapse = 16 * time.Hour
+)
 
 // capLocked is how many connections the pool may hold: max, or the soft
 // cap below it, until it lapses. p.mu must be held.
 func (p *pool[C]) capLocked() int {
-	if p.soft > 0 && !p.opts.now().Before(p.softUntil) {
-		p.soft = 0
+	if p.softOn && !p.opts.now().Before(p.softUntil) {
+		p.softOn = false
+		p.lapsed = true
 	}
-	if p.soft > 0 {
+	if p.softOn {
 		return min(p.max, p.soft)
 	}
 	return p.max
+}
+
+// liftSoftLocked ends a soft cap and any growth probing. p.mu must be held.
+func (p *pool[C]) liftSoftLocked() {
+	p.softOn = false
+	p.lapsed = false
+	p.refusedProbes = 0
 }
 
 // seatsLocked counts the seats the account holds on the server through
@@ -274,10 +294,12 @@ func (p *pool[C]) seatsLocked() int { return p.open - p.dialing + p.outside }
 
 // softCap caps the pool at the connections it holds that have logged in
 // (inferred refusal of a pooled dial), or at one fewer, to make room for a
-// connection dialed outside it (outside), never below one, and takes idle
-// connections off the pool down to the cap, for the caller to log out, as
-// yieldSlot does. It never changes max.
-func (p *pool[C]) softCap(outside bool) (n int, retire []C) {
+// connection dialed outside it (outside), and takes idle connections off
+// the pool down to the cap, for the caller to log out, as yieldSlot does.
+// A pool that holds none is capped at none: its next dial waits for the
+// lapse. probe says the refused dial was a growth probe, which stretches
+// the next lapse. It never changes max.
+func (p *pool[C]) softCap(outside, probe bool) (n int, retire []C) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	established := p.open - p.dialing
@@ -289,9 +311,14 @@ func (p *pool[C]) softCap(outside bool) (n int, retire []C) {
 		established--
 		seats-- // the refused connection still counts as outside
 	}
-	p.soft = min(p.max, max(1, established))
+	if probe {
+		p.refusedProbes++
+	}
+	p.softOn = true
+	p.lapsed = false
+	p.soft = min(p.max, established)
 	p.softSeats = seats
-	p.softUntil = p.opts.now().Add(softLapse)
+	p.softUntil = p.opts.now().Add(p.lapseLocked())
 	for p.open-p.dialing > p.soft && len(p.idle) > 0 {
 		e := p.idle[0] // the oldest
 		p.idle = p.idle[1:]
@@ -317,7 +344,12 @@ func (p *pool[C]) loginSucceeded() {
 
 // loginSucceededLocked is loginSucceeded with p.mu held.
 func (p *pool[C]) loginSucceededLocked() {
-	if p.soft == 0 {
+	p.capLocked() // a cap past its time has lapsed
+	if !p.softOn {
+		if p.lapsed && p.seatsLocked() > p.softSeats {
+			// A dial past the lapsed cap got in: the table had room.
+			p.liftSoftLocked()
+		}
 		return
 	}
 	seats := p.seatsLocked()
@@ -325,9 +357,23 @@ func (p *pool[C]) loginSucceededLocked() {
 		return
 	}
 	p.softSeats = seats
+	p.refusedProbes = 0
 	if p.soft++; p.soft >= p.max {
-		p.soft = 0
+		p.liftSoftLocked()
 	}
+}
+
+// lapseLocked is how long a soft cap set now lasts: softLapse, doubled
+// for each growth probe refused since a login last showed a seat, up to
+// maxSoftLapse. p.mu must be held.
+func (p *pool[C]) lapseLocked() time.Duration {
+	d := softLapse
+	for range p.refusedProbes {
+		if d *= 2; d >= maxSoftLapse {
+			return maxSoftLapse
+		}
+	}
+	return d
 }
 
 // roomForDial reports whether a pooled dial about to log in still has a
@@ -337,7 +383,16 @@ func (p *pool[C]) loginSucceededLocked() {
 func (p *pool[C]) roomForDial() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.soft == 0 || p.open-p.dialing < p.soft
+	return !p.softOn || p.open-p.dialing < min(p.max, p.soft)
+}
+
+// probeDial reports whether a pooled dial about to log in is a growth
+// probe: the soft cap lapsed while the pool holds connections that logged
+// in, so the dial may meet a table full of them.
+func (p *pool[C]) probeDial() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.softOn && p.lapsed && p.open-p.dialing > 0
 }
 
 // yieldSlot makes room for a connection dialed outside the pool that the
@@ -361,9 +416,9 @@ func (p *pool[C]) yieldSlot() (n int, retire []C, atCap bool) {
 		p.max = max(1, p.max-1)
 		target = p.max
 	}
-	if p.soft > 0 {
+	if p.softOn {
 		// Dials still logging in hold no seat to give up.
-		p.soft = max(1, min(p.soft, p.open-p.dialing-1))
+		p.soft = max(0, min(p.soft, p.open-p.dialing-1))
 	}
 	for p.open > target && len(p.idle) > 0 {
 		e := p.idle[0] // the oldest
