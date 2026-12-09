@@ -304,10 +304,11 @@ func TestStorePoolGrowthAtTheSessionCapShrinksThePoolInMemory(t *testing.T) {
 		t.Errorf("third borrow once a connection came back = %v, want it served", err)
 	}
 	mg.s.release(held[1])
-	// Two at the start, the refused one, and the password check the first
-	// connection back ran on its own seat.
-	if n := logins.Load(); n != 4 {
-		t.Errorf("logins = %d, want 4: the pool stopped dialing past the table", n)
+	// Two at the start and the refused one. The first connection back went
+	// to the waiting call, not to a password check, which never runs while
+	// a call waits.
+	if n := logins.Load(); n != 3 {
+		t.Errorf("logins = %d, want 3: the pool stopped dialing past the table", n)
 	}
 	if n := mg.s.PoolSize(); n != 2 {
 		t.Errorf("pool size = %d, want 2, what the pool held when the table refused it", n)
