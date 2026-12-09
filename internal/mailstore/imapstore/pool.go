@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yaklabco/chainmail/internal/auth"
 	"github.com/yaklabco/chainmail/internal/mailstore"
 )
 
@@ -65,14 +66,13 @@ type pool[C pooled] struct {
 	lapsed        bool
 	refusedProbes int
 	// While a soft cap is on or lapsed, now and then, at verifyAt, a
-	// connection coming back is logged out instead of kept, and freedSeat
-	// marks the dial that takes its place: a login into a seat known to be
-	// free. It shows whether the password still works, which a growth
-	// probe's refusal cannot: a working one gets in, and a refused one is
-	// counted (auth.Manager.RejectedSeatFree).
-	freedSeat bool
-	verifyAt  time.Time
-	open      int // connections dialing, borrowed or idle
+	// connection coming back is used to check the password (claimCheck):
+	// the store logs it out and logs in again into its seat, in one step
+	// under the login gate (Store.checkSeat). The seat is known to be
+	// free, so the check shows whether the password still works, which a
+	// growth probe's refusal cannot.
+	verifyAt time.Time
+	open     int // connections dialing, borrowed or idle
 	// dialing counts the connections in open that are still logging in.
 	dialing int
 	// closing are connections taken off open that are still logging out.
@@ -130,6 +130,9 @@ func (p *pool[C]) take(ctx context.Context, folder string, writable, background 
 			p.mu.Unlock()
 			return zero, errPoolClosed
 		}
+		// One cap for the whole pass, so a lapse between two reads of it
+		// cannot wake no one.
+		limit := p.capLocked()
 		// A connection put or discard frees goes to a waiting foreground
 		// call: background work takes nothing until no one waits, even
 		// in the moment before the woken waiter takes the lock.
@@ -147,7 +150,7 @@ func (p *pool[C]) take(ctx context.Context, folder string, writable, background 
 				}
 				return e.c, nil
 			}
-			if p.open < p.capLocked() {
+			if p.open < limit {
 				p.open++
 				p.dialing++
 				p.peak = max(p.peak, p.slotsLocked())
@@ -158,10 +161,12 @@ func (p *pool[C]) take(ctx context.Context, folder string, writable, background 
 				if err != nil {
 					p.open--
 					p.broadcastLocked()
-					if errors.Is(err, errNoSeat) {
-						// The cap fell while this dial waited to log in:
-						// wait for a connection, as if there had been no
-						// room, or tell background work the pool is busy.
+					// The cap fell while this dial waited to log in, or
+					// the server's table refused it while the pool holds
+					// connections: wait for one of them, as if there had
+					// been no room, or tell background work the pool is
+					// busy. A refusal with nothing open is the caller's.
+					if errors.Is(err, errNoSeat) || (errors.Is(err, auth.ErrSessionLimit) && p.open > 0) {
 						p.mu.Unlock()
 						if background {
 							return zero, mailstore.ErrBusy
@@ -180,7 +185,7 @@ func (p *pool[C]) take(ctx context.Context, folder string, writable, background 
 			p.mu.Unlock()
 			return zero, mailstore.ErrBusy
 		}
-		if p.open == 0 && p.capLocked() == 0 {
+		if p.open == 0 && limit == 0 {
 			// Nothing is open to come back, and the cap allows no dial:
 			// waiting would only run out the caller's time.
 			p.mu.Unlock()
@@ -235,14 +240,6 @@ func (p *pool[C]) put(c C) {
 		p.logout(c) // the pool closed or shrank
 		return
 	}
-	if p.verifyDueLocked() {
-		p.freedSeat = true
-		p.verifyAt = p.opts.now().Add(verifyEvery)
-		p.startLogoutLocked()
-		p.mu.Unlock()
-		p.logout(c) // its seat is for the next dial to check the password on
-		return
-	}
 	e := &idleConn[C]{c: c, since: p.opts.now()}
 	e.timer = time.AfterFunc(p.opts.idleLogout, func() { p.expire(e) })
 	p.idle = append(p.idle, e)
@@ -291,24 +288,28 @@ const (
 	verifyEvery  = 30 * time.Minute
 )
 
-// verifyDueLocked reports whether a connection coming back should free
-// its seat for a check of the password: the pool is capped or probing,
-// no freed seat is waiting for its dial, and the time has come. The
-// connection may be the pool's only one: the next call then dials into
-// its seat, which a working password gets straight back into. p.mu must
-// be held.
-func (p *pool[C]) verifyDueLocked() bool {
-	return (p.softOn || p.lapsed) && !p.freedSeat && !p.opts.now().Before(p.verifyAt)
-}
-
-// takeFreedSeat reports whether the dial about to log in goes into a seat
-// the pool freed to check the password on, and uses that seat up.
-func (p *pool[C]) takeFreedSeat() bool {
+// claimCheck reports whether a borrowed connection coming back should be
+// used to check the password on its seat (Store.checkSeat): the pool is
+// capped or probing, and the time has come. A claim sets the next time.
+// The connection stays counted in open until the check puts it, or its
+// replacement, back (put) or gives its slot up (forget).
+func (p *pool[C]) claimCheck() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	freed := p.freedSeat
-	p.freedSeat = false
-	return freed
+	if p.closed || (!p.softOn && !p.lapsed) || p.opts.now().Before(p.verifyAt) {
+		return false
+	}
+	p.verifyAt = p.opts.now().Add(verifyEvery)
+	return true
+}
+
+// forget gives up the slot of a borrowed connection that has already
+// logged out, such as one a failed check of the password closed.
+func (p *pool[C]) forget() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.open--
+	p.broadcastLocked()
 }
 
 // capLocked is how many connections the pool may hold: max, or the soft
@@ -334,7 +335,6 @@ func (p *pool[C]) liftSoftLocked() {
 	p.softOn = false
 	p.lapsed = false
 	p.refusedProbes = 0
-	p.freedSeat = false
 	p.verifyAt = time.Time{}
 	p.broadcastLocked()
 }
@@ -476,6 +476,10 @@ func (p *pool[C]) yieldSlot() (n int, retire []C, atCap bool) {
 	if p.softOn {
 		// Dials still logging in hold no seat to give up.
 		p.soft = max(0, min(p.soft, p.open-p.dialing-1))
+		if p.soft == 0 {
+			p.refusedProbes = 0
+			p.softUntil = p.opts.now().Add(softLapse)
+		}
 	}
 	for p.open > target && len(p.idle) > 0 {
 		e := p.idle[0] // the oldest
@@ -598,4 +602,11 @@ func (p *pool[C]) close() error {
 func (p *pool[C]) broadcastLocked() {
 	close(p.wake)
 	p.wake = make(chan struct{})
+}
+
+// idleCount returns how many connections sit idle in the pool.
+func (p *pool[C]) idleCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.idle)
 }

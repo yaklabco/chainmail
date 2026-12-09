@@ -170,6 +170,10 @@ type Store struct {
 	// dialTimeout bounds connecting and logging in: the package's
 	// dialTimeout, unless a test shrinks it.
 	dialTimeout time.Duration
+	// seatSettle is how long a password check waits between logging a
+	// connection out and logging in into its seat, for the server to free
+	// it: defaultSeatSettle, unless a test shrinks it.
+	seatSettle time.Duration
 	// nsWait, when a test sets it, runs as a call starts waiting for
 	// another call's namespace discovery to finish.
 	nsWait func()
@@ -210,10 +214,14 @@ var _ mailstore.Store = (*Store)(nil)
 // closeWait bounds how long Close waits for borrowed connections to come back.
 const closeWait = 5 * time.Second
 
+// defaultSeatSettle is how long a password check gives the server to free
+// a seat after LOGOUT (Store.checkSeat).
+const defaultSeatSettle = 500 * time.Millisecond
+
 // New returns a Store for acct. It connects on first use.
 func New(acct config.ResolvedAccount, creds Credentialer, opts Options) *Store {
 	opts = opts.withDefaults()
-	s := &Store{acct: acct, creds: creds, opts: opts, loginGate: make(chan struct{}, 1), nsGate: make(chan struct{}, 1), chunk: chunkSize, dialTimeout: dialTimeout, after: time.After, watches: map[*watchConn]struct{}{}}
+	s := &Store{acct: acct, creds: creds, opts: opts, loginGate: make(chan struct{}, 1), nsGate: make(chan struct{}, 1), chunk: chunkSize, dialTimeout: dialTimeout, seatSettle: defaultSeatSettle, after: time.After, watches: map[*watchConn]struct{}{}}
 	s.pool = newPool(s.dial, poolOptions{size: opts.PoolSize, noopAfter: opts.NoopAfter, idleLogout: opts.IdleLogout, now: opts.Now})
 	return s
 }
@@ -326,11 +334,20 @@ func (s *Store) borrowAs(ctx context.Context, folder string, writable, backgroun
 
 // release hands a borrowed connection back, or drops it if it broke.
 func (s *Store) release(c *conn) {
+	if !c.Dead() && s.pool.claimCheck() {
+		go s.checkSeat(c) // it calls returned once the connection is back
+		return
+	}
 	if c.Dead() {
 		s.pool.discard(c)
 	} else {
 		s.pool.put(c)
 	}
+	s.returned()
+}
+
+// returned ends a borrow, waking Close once none is left.
+func (s *Store) returned() {
 	s.mu.Lock()
 	s.borrowed--
 	if s.borrowed == 0 && s.drained != nil {
@@ -351,19 +368,16 @@ func (s *Store) dial(ctx context.Context) (*conn, error) {
 		n      int
 		retire []*conn
 		probe  bool
-		freed  bool
 	)
 	c, err := s.connectWith(ctx, nil, &seatHooks{
 		room: func() bool {
 			if !s.pool.roomForDial() {
 				return false
 			}
-			freed = s.pool.takeFreedSeat()
-			probe = !freed && s.pool.probeDial()
+			probe = s.pool.probeDial()
 			return true
 		},
 		probe:  func() bool { return probe },
-		freed:  func() bool { return freed },
 		capped: func() { n, retire = s.pool.softCap(false, probe) },
 	})
 	switch {
@@ -383,22 +397,61 @@ func (s *Store) dial(ctx context.Context) (*conn, error) {
 // seatHooks tie a dial to the pool's seats, under the login gate, so no
 // other dial of the store logs in between: room runs once the gate is
 // held, and a false answer ends the dial with errNoSeat before the
-// credentials are asked for; probe says the dial is a growth probe, whose
-// refusal goes to RejectedProbe; freed says it goes into a seat the pool
-// freed, whose refusal goes to RejectedSeatFree; capped runs, still under
-// the gate, when the server's refusal is read as its session limit
-// (auth.ErrSessionLimit).
+// credentials are asked for; beforeDial runs once the credentials are in
+// hand, just before the login goes out; probe says the dial is a growth
+// probe, whose refusal goes to RejectedProbe; freed says it goes into a
+// seat known to be free, whose refusal goes to RejectedSeatFree; capped
+// runs, still under the gate, when the server's refusal is read as its
+// session limit (auth.ErrSessionLimit).
 type seatHooks struct {
-	room   func() bool
-	probe  func() bool
-	freed  func() bool
-	capped func()
+	room       func() bool
+	beforeDial func()
+	probe      func() bool
+	freed      func() bool
+	capped     func()
+}
+
+// checkSeat checks the password on the seat of c, a connection coming
+// back to a capped pool (pool.claimCheck), in one step under the login
+// gate: with credentials in hand it logs c out, gives the server
+// seatSettle to free the seat, and logs in again into it. No other dial of
+// the store can take the seat between. A working password gets in, and
+// the new connection takes c's place; a refusal is of a password meeting
+// a free seat (auth.Manager.RejectedSeatFree), and c's slot is given up.
+// When no login can go out, such as while IMAP waits for a retry window,
+// c goes back as it is.
+//
+//nolint:contextcheck // the check outlives the call that returned c, so it runs on a context of its own, bounded by the dial timeout.
+func (s *Store) checkSeat(c *conn) {
+	defer s.returned()
+	ctx, cancel := context.WithTimeout(context.Background(), s.dialTimeout+s.seatSettle)
+	defer cancel()
+	closed := false
+	nc, err := s.connectWith(ctx, nil, &seatHooks{
+		beforeDial: func() {
+			_ = c.Close() // the seat is what the check needs; LOGOUT's outcome changes nothing
+			closed = true
+			if s.seatSettle > 0 {
+				time.Sleep(s.seatSettle)
+			}
+		},
+		freed: func() bool { return true },
+	})
+	switch {
+	case !closed:
+		s.pool.put(c)
+	case err == nil:
+		s.pool.put(nc)
+	default:
+		s.opts.Logger.Info("password check on a freed seat failed", logAttrs(err, "account", s.acct.Name)...)
+		s.pool.forget()
+	}
 }
 
 // errTableFull is a foreground call the pool cannot serve: it holds no
 // connection, and an inferred session limit allows it none until the cap
 // lapses. It matches auth.ErrSessionLimit and mailstore.ErrUnavailable.
-var errTableFull = fmt.Errorf("%w: %w: the server's session table is full of the account's other sessions", mailstore.ErrUnavailable, auth.ErrSessionLimit)
+var errTableFull = fmt.Errorf("%w: %w: the server's session table is full of the account's other sessions; chainmail tries again within 30 minutes", mailstore.ErrUnavailable, auth.ErrSessionLimit)
 
 // connLimited logs that the server refused a connection for being over
 // its limit and the pool's cap is now n, and tells OnConnLimit.
@@ -458,6 +511,9 @@ func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.Unilater
 	}
 	if err != nil {
 		return nil, err
+	}
+	if seat != nil && seat.beforeDial != nil {
+		seat.beforeDial()
 	}
 	sess, err := Dial(ctx, s.acct.IMAP, creds, DialOptions{RootCAs: s.opts.RootCAs, Timeout: s.dialTimeout, unilateral: unilateral})
 	switch {

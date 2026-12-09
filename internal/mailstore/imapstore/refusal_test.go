@@ -83,6 +83,9 @@ smtp = { host = "127.0.0.1", port = 1, security = "tls" }
 		opts.Now = clock.now
 	}
 	s := New(acct, m, opts)
+	// The fake server stops counting a session within milliseconds of its
+	// LOGOUT, so a password check need not wait long for the seat.
+	s.seatSettle = 20 * time.Millisecond
 	t.Cleanup(func() { _ = s.Close() })
 	return managed{s: s, m: m, clock: clock}
 }
@@ -263,12 +266,14 @@ func TestStoreProbeAtTheSessionCapIsALimit(t *testing.T) {
 // TestStorePoolGrowthAtTheSessionCapShrinksThePoolInMemory checks that a
 // refusal only inferred to be the session cap caps the pool at what it
 // holds, so it stops dialing past the table, without being a stated
-// connection limit.
+// connection limit, and that the call whose dial was refused waits for one
+// of the pool's connections rather than fail.
 func TestStorePoolGrowthAtTheSessionCapShrinksThePoolInMemory(t *testing.T) {
 	t.Parallel()
+	var logins atomic.Int32
 	ca := tlstest.New(t)
 	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
-		Username: "host@example.test", Password: "pw", MaxConns: 2, LimitError: bareNO,
+		Username: "host@example.test", Password: "pw", MaxConns: 2, LimitError: bareNO, Logins: &logins,
 	})
 	mg := newManaged(t, ca, ep, "pw", Options{PoolSize: 4})
 	var held []*conn
@@ -279,12 +284,30 @@ func TestStorePoolGrowthAtTheSessionCapShrinksThePoolInMemory(t *testing.T) {
 		}
 		held = append(held, c)
 	}
-	_, err := mg.s.borrow(t.Context(), "", false)
-	if !errors.Is(err, auth.ErrSessionLimit) || errors.Is(err, mailstore.ErrConnLimit) || errors.Is(err, auth.ErrRejected) {
-		t.Fatalf("third borrow = %v, want an inferred session limit, not ErrConnLimit or ErrRejected", err)
+	// The third call's dial is refused; it then waits for a connection.
+	got := make(chan error, 1)
+	go func() {
+		c, err := mg.s.borrow(t.Context(), "", false)
+		if err == nil {
+			mg.s.release(c)
+		}
+		got <- err
+	}()
+	waitFor(t, func() bool { return logins.Load() == 3 })
+	select {
+	case err := <-got:
+		t.Fatalf("third borrow = %v after its dial was refused, want it to wait for a connection", err)
+	case <-time.After(200 * time.Millisecond):
 	}
-	for _, c := range held {
-		mg.s.release(c)
+	mg.s.release(held[0])
+	if err := <-got; err != nil {
+		t.Errorf("third borrow once a connection came back = %v, want it served", err)
+	}
+	mg.s.release(held[1])
+	// Two at the start, the refused one, and the password check the first
+	// connection back ran on its own seat.
+	if n := logins.Load(); n != 4 {
+		t.Errorf("logins = %d, want 4: the pool stopped dialing past the table", n)
 	}
 	if n := mg.s.PoolSize(); n != 2 {
 		t.Errorf("pool size = %d, want 2, what the pool held when the table refused it", n)
@@ -858,4 +881,132 @@ func TestPoolForgetsProbingOnceEmpty(t *testing.T) {
 	if lapsed || refused != 0 || d != softLapse {
 		t.Errorf("lapsed %t, refused probes %d, next lapse %v, want none and %v", lapsed, refused, d, softLapse)
 	}
+}
+
+// fullTable returns a capped store at a 2-session table: both seats held
+// by the pool, and one refused dial past them.
+func fullTable(t *testing.T, logins *atomic.Int32) (managed, []*conn) {
+	t.Helper()
+	mg, held, _ := fullTableCounted(t, logins)
+	return mg, held
+}
+
+// fullTableCounted is fullTable, with the server's count of the user's
+// logged-in sessions.
+func fullTableCounted(t *testing.T, logins *atomic.Int32) (managed, []*conn, *atomic.Int32) {
+	t.Helper()
+	conns := new(atomic.Int32)
+	ca := tlstest.New(t)
+	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
+		Username: "host@example.test", Password: "pw", MaxConns: 2, LimitError: bareNO, Logins: logins, Conns: conns,
+	})
+	mg := newManaged(t, ca, ep, "pw", Options{PoolSize: 4})
+	var held []*conn
+	for range 2 {
+		c, err := mg.s.borrow(t.Context(), "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	if _, err := mg.s.borrowAs(t.Context(), "", false, true); !errors.Is(err, mailstore.ErrBusy) {
+		t.Fatalf("background borrow past the table = %v, want ErrBusy", err)
+	}
+	if n := mg.s.PoolSize(); n != 2 {
+		t.Fatalf("pool size = %d, want capped at 2", n)
+	}
+	return mg, held, conns
+}
+
+// TestStoreSeatCheckHoldsTheGateWhileTheSeatIsFree starts a watch the
+// moment a check has logged its connection out, while the seat is free:
+// the watch must wait, and the check get the seat, or a working password's
+// check would be refused and counted.
+func TestStoreSeatCheckHoldsTheGateWhileTheSeatIsFree(t *testing.T) {
+	t.Parallel()
+	var logins atomic.Int32
+	mg, held, conns := fullTableCounted(t, &logins)
+	mg.s.seatSettle = 300 * time.Millisecond
+	mg.s.release(held[0]) // the check runs, as its time has come
+	waitFor(t, func() bool { return conns.Load() < 2 })
+	before := logins.Load()
+	w, err := mg.s.OpenWatch(t.Context(), "INBOX")
+	// Both logins, the check's and the watch's, have reached the server
+	// before the watch, if it got in, gives its seat back.
+	waitFor(t, func() bool { return logins.Load()-before == 2 })
+	if err == nil {
+		t.Error("the watch got in while the check held the seat it freed")
+		_ = w.Close()
+	}
+	if st := mg.state(t); st.Required || st.Retrying {
+		t.Errorf("State = %+v, want ok: the check got the seat it freed", st)
+	}
+	mg.s.release(held[1])
+}
+
+// TestStoreSeatCheckIsOneStep checks that a password check on a freed
+// seat logs out and logs in again with no other dial of the store between:
+// a watch dialing at the same moment cannot take the seat and make the
+// working password's check fail.
+func TestStoreSeatCheckIsOneStep(t *testing.T) {
+	t.Parallel()
+	var logins atomic.Int32
+	mg, held := fullTable(t, &logins)
+	for range 10 {
+		watched := make(chan struct{})
+		go func() {
+			defer close(watched)
+			if w, err := mg.s.OpenWatch(t.Context(), "INBOX"); err == nil {
+				_ = w.Close()
+			}
+		}()
+		// Both connections come back; the first runs the check, as its
+		// time has come, while the watch dials.
+		for _, c := range held {
+			mg.s.release(c)
+		}
+		held = held[:0]
+		<-watched
+		for range 2 {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			if c, err := mg.s.borrow(ctx, "", false); err == nil {
+				held = append(held, c)
+			}
+			cancel()
+		}
+		if st := mg.state(t); st.Required || st.Retrying {
+			t.Fatalf("State = %+v, want ok: the check runs on a seat no one else can take", st)
+		}
+		mg.clock.advance(verifyEvery)
+	}
+	for _, c := range held {
+		mg.s.release(c)
+	}
+}
+
+// TestStoreSeatCheckWaitsForTheRetryWindow checks that a check that may
+// send no login, as while IMAP waits for its next retry window, keeps the
+// connection it would have logged out.
+func TestStoreSeatCheckWaitsForTheRetryWindow(t *testing.T) {
+	t.Parallel()
+	var logins atomic.Int32
+	mg, held := fullTable(t, &logins)
+	// The streak runs out and IMAP retries.
+	for range 2 {
+		c, err := mg.m.Credentials(t.Context(), "host")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = mg.m.Rejected("host", c)
+	}
+	if st := mg.state(t); !st.Retrying {
+		t.Fatalf("State = %+v, want retrying", st)
+	}
+	before := logins.Load()
+	mg.s.release(held[0])
+	waitFor(t, func() bool { return mg.s.OpenConns() == 2 && mg.s.pool.idleCount() == 1 })
+	if n := logins.Load() - before; n != 0 {
+		t.Errorf("the check sent %d logins with IMAP's window closed, want 0", n)
+	}
+	mg.s.release(held[1])
 }

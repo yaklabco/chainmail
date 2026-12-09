@@ -52,7 +52,7 @@ func toConnectError(err error) *connect.Error {
 		return api.New(connect.CodeUnavailable, api.ReasonServerUnavailable,
 			"chainmail logs in again at "+retry.At.UTC().Format(time.RFC3339)+"; see: chainmail accounts list", err)
 	case errors.Is(err, auth.ErrSessionLimit):
-		return api.New(connect.CodeUnavailable, api.ReasonServerUnavailable, "the server is at its session limit for the account; try again shortly", err)
+		return api.New(connect.CodeUnavailable, api.ReasonServerUnavailable, "the server is at its session limit for the account; chainmail tries again as sessions free up, within 30 minutes", err)
 	case errors.As(err, &required):
 		return api.New(connect.CodeUnauthenticated, api.ReasonAuthRequired, required.Hint, err)
 	case errors.As(err, &rejected):
