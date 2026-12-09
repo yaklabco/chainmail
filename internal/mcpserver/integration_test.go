@@ -245,6 +245,12 @@ func TestMCPAgainstDovecot(t *testing.T) {
 		if r.Action == "secret.set" {
 			continue // set by the harness's own client
 		}
+		if r.Action == "limits.probe" && r.Client == "daemon" {
+			// The daemon's own background probe, which the store's first
+			// use starts. The calls above that log in wait for it, so its
+			// row is written before the log is read.
+			continue
+		}
 		if r.Client != "mcp" {
 			t.Errorf("audit row %+v has client %q, want mcp", r, r.Client)
 		}

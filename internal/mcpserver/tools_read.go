@@ -61,8 +61,8 @@ type accountOut struct {
 	Provider          string `json:"provider" jsonschema:"the mail provider, such as gmail, icloud, hostinger or custom"`
 	Address           string `json:"address" jsonschema:"the account's own address"`
 	AuthMethod        string `json:"auth_method" jsonschema:"password or oauth2"`
-	AuthState         string `json:"auth_state" jsonschema:"ok, or required when the user must log in again"`
-	AuthDetail        string `json:"auth_detail,omitempty" jsonschema:"why auth is required and what the user should run"`
+	AuthState         string `json:"auth_state" jsonschema:"ok; retrying when the server refused a login that worked before and chainmail tries again by itself; or required when the user must log in again"`
+	AuthDetail        string `json:"auth_detail,omitempty" jsonschema:"why auth is required and what the user should run, or when a retrying account tries again"`
 	AllowExpunge      bool   `json:"allow_expunge" jsonschema:"policy lets expunge delete this account's mail for good"`
 	AllowFolderDelete bool   `json:"allow_folder_delete" jsonschema:"policy lets delete_folder delete this account's folders"`
 }
@@ -77,6 +77,8 @@ func authState(s chainmailv1.AuthState) string {
 		return "ok"
 	case chainmailv1.AuthState_AUTH_STATE_REQUIRED:
 		return "required"
+	case chainmailv1.AuthState_AUTH_STATE_RETRYING:
+		return "retrying"
 	default:
 		return "unknown"
 	}

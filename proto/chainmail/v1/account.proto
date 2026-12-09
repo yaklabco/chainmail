@@ -12,6 +12,11 @@ enum AuthState {
   AUTH_STATE_OK = 1;
   // Credentials are missing or were rejected. auth_detail says what to run.
   AUTH_STATE_REQUIRED = 2;
+  // The server refused credentials that logged in before. chainmail tries
+  // them once more at auth_retry_at, or at the next login when that is
+  // unset, and parks the account if refusals go on. Calls meanwhile fail
+  // with SERVER_UNAVAILABLE. Nothing needs doing.
+  AUTH_STATE_RETRYING = 3;
 }
 
 // Account is one configured mail account.
@@ -22,11 +27,16 @@ message Account {
   // "password" or "oauth2".
   string auth_method = 4;
   AuthState auth_state = 5;
-  // Why auth is required, and what to run, when auth_state is AUTH_STATE_REQUIRED.
+  // Why auth is required, and what to run, when auth_state is
+  // AUTH_STATE_REQUIRED, or why it is retrying, when AUTH_STATE_RETRYING.
   string auth_detail = 6;
   // What the policy lets agents do on this account, after the global and
   // the account's own policy tables. Never the send allowlist.
   AccountCapabilities capabilities = 7;
+  // The earliest chainmail logs in again, when auth_state is
+  // AUTH_STATE_RETRYING. Unset while retrying means the next login, such
+  // as the next send, may try at once.
+  google.protobuf.Timestamp auth_retry_at = 8;
 }
 
 // AccountCapabilities says which policy-gated actions an account allows.

@@ -21,11 +21,28 @@ import (
 	"github.com/yaklabco/chainmail/internal/provider"
 )
 
-// Credentialer issues login credentials for an account and hears when a
-// server refuses them. *auth.Manager implements it.
+// Credentialer issues login credentials for an account and hears how
+// logins with them went. *auth.Manager implements it.
 type Credentialer interface {
+	// Credentials returns what to log in with. An error matching
+	// auth.ErrRetrying means a refused secret waits for its next try.
 	Credentials(ctx context.Context, account string) (auth.Credentials, error)
-	Rejected(account string, creds auth.Credentials)
+	// Accepted hears that a login with creds got in. The store calls the
+	// func it returns once the session has ended.
+	Accepted(account string, creds auth.Credentials) (release func())
+	// Rejected hears that the server refused creds and says what that
+	// means: an *auth.RejectedError when the account is parked,
+	// auth.ErrSessionLimit when the server seems over its session cap, or an
+	// *auth.RetryError when the account tries again later.
+	Rejected(account string, creds auth.Credentials) error
+	// RejectedProbe is Rejected for a pooled dial that only grew past a
+	// session table the pool met before (pool.probeDial): while sessions
+	// of the secret are open and one got in lately, its refusal is the
+	// table, and is counted nowhere.
+	RejectedProbe(account string, creds auth.Credentials) error
+	// RejectedSeatFree is Rejected for a pooled dial into a seat the pool
+	// had just freed (pool.takeFreedSeat): never a session limit.
+	RejectedSeatFree(account string, creds auth.Credentials) error
 }
 
 // Options tune a Store. The zero value gives the spec's values.
@@ -133,8 +150,9 @@ type Store struct {
 	// loginGate holds one token, and every dial takes it, so logins wait in
 	// line and a bad password is tried once, not once per pooled connection.
 	// That holds after a password is rotated or revoked while the daemon
-	// runs, too. The account parks on the refusal, and the dials behind it
-	// get AUTH_REQUIRED from the Credentialer without dialing. The cost is
+	// runs, too. The account parks on the refusal, or waits to retry a
+	// password that logged in before, and the dials behind it get
+	// AUTH_REQUIRED or a retry error from the Credentialer without dialing. The cost is
 	// that concurrent dials, which happen when the pool fills, run one after
 	// another. It is a channel rather than a mutex so a waiter can give up
 	// when its context ends.
@@ -152,6 +170,15 @@ type Store struct {
 	// dialTimeout bounds connecting and logging in: the package's
 	// dialTimeout, unless a test shrinks it.
 	dialTimeout time.Duration
+	// seatSettle is how long a password check waits between logging a
+	// connection out and logging in into its seat, for the server to free
+	// it: defaultSeatSettle, unless a test shrinks it.
+	seatSettle time.Duration
+	// checks is the context password checks run on (checkSeat), which
+	// outlive the calls that returned their connections. Close cancels it
+	// with stopChecks.
+	checks     context.Context //nolint:containedctx // the store's own lifetime, which Close ends
+	stopChecks context.CancelFunc
 	// nsWait, when a test sets it, runs as a call starts waiting for
 	// another call's namespace discovery to finish.
 	nsWait func()
@@ -192,10 +219,15 @@ var _ mailstore.Store = (*Store)(nil)
 // closeWait bounds how long Close waits for borrowed connections to come back.
 const closeWait = 5 * time.Second
 
+// defaultSeatSettle is how long a password check gives the server to free
+// a seat after LOGOUT (Store.checkSeat).
+const defaultSeatSettle = 500 * time.Millisecond
+
 // New returns a Store for acct. It connects on first use.
 func New(acct config.ResolvedAccount, creds Credentialer, opts Options) *Store {
 	opts = opts.withDefaults()
-	s := &Store{acct: acct, creds: creds, opts: opts, loginGate: make(chan struct{}, 1), nsGate: make(chan struct{}, 1), chunk: chunkSize, dialTimeout: dialTimeout, after: time.After, watches: map[*watchConn]struct{}{}}
+	s := &Store{acct: acct, creds: creds, opts: opts, loginGate: make(chan struct{}, 1), nsGate: make(chan struct{}, 1), chunk: chunkSize, dialTimeout: dialTimeout, seatSettle: defaultSeatSettle, after: time.After, watches: map[*watchConn]struct{}{}}
+	s.checks, s.stopChecks = context.WithCancel(context.Background())
 	s.pool = newPool(s.dial, poolOptions{size: opts.PoolSize, noopAfter: opts.NoopAfter, idleLogout: opts.IdleLogout, now: opts.Now})
 	return s
 }
@@ -215,6 +247,7 @@ func (s *Store) gmail() bool { return s.acct.Provider.Gmail }
 // closes stores. Close still waits up to 5 seconds for connections that are
 // out, logging each out as it comes back, and reports any that did not.
 func (s *Store) Close() error {
+	s.stopChecks() // a check of the password in flight sends nothing more
 	idle := make(chan error, 1)
 	go func() { idle <- s.pool.close() }()
 	watched := make(chan error, 1)
@@ -266,7 +299,8 @@ func (s *Store) ConnPeak() int { return s.pool.connPeak() }
 
 // PoolSize returns the most connections the store opens at once:
 // Options.PoolSize, less one for each time the server refused a connection
-// for being over its limit.
+// for being over its limit, or lower while a session limit inferred from
+// the account's open sessions caps the pool.
 func (s *Store) PoolSize() int { return s.pool.size() }
 
 // borrow takes a connection from the pool, preferring one with folder open,
@@ -281,7 +315,7 @@ func (s *Store) borrow(ctx context.Context, folder string, writable bool) (*conn
 
 // borrowAs is borrow, for background work when background is set, whatever
 // ctx says. A background dial the server refuses for being over its
-// connection limit shrinks the pool as any refusal does (dial), and is
+// connection limit, stated or inferred, caps the pool as dial says, and is
 // ErrBusy to the caller: the account is not down, it has no connection to
 // spare.
 func (s *Store) borrowAs(ctx context.Context, folder string, writable, background bool) (*conn, error) {
@@ -294,7 +328,7 @@ func (s *Store) borrowAs(ctx context.Context, folder string, writable, backgroun
 		switch {
 		case errors.Is(err, errPoolClosed):
 			return nil, fmt.Errorf("%w: %w", mailstore.ErrUnavailable, err)
-		case background && errors.Is(err, mailstore.ErrConnLimit):
+		case background && (errors.Is(err, mailstore.ErrConnLimit) || errors.Is(err, auth.ErrSessionLimit)):
 			return nil, mailstore.ErrBusy
 		}
 		return nil, err
@@ -307,11 +341,20 @@ func (s *Store) borrowAs(ctx context.Context, folder string, writable, backgroun
 
 // release hands a borrowed connection back, or drops it if it broke.
 func (s *Store) release(c *conn) {
+	if !c.Dead() && s.pool.claimCheck() {
+		go s.checkSeat(c) // it calls returned once the connection is back
+		return
+	}
 	if c.Dead() {
 		s.pool.discard(c)
 	} else {
 		s.pool.put(c)
 	}
+	s.returned()
+}
+
+// returned ends a borrow, waking Close once none is left.
+func (s *Store) returned() {
 	s.mu.Lock()
 	s.borrowed--
 	if s.borrowed == 0 && s.drained != nil {
@@ -322,14 +365,111 @@ func (s *Store) release(c *conn) {
 }
 
 // dial opens a pooled connection. A refusal for being over the server's
-// connection limit shrinks the pool and tells OnConnLimit.
+// connection limit shrinks the pool and tells OnConnLimit. A refusal only
+// inferred to be the session limit (auth.ErrSessionLimit) caps the pool at
+// what it holds (pool.softCap), so it stops dialing past the server's
+// table, but tells no one and records nothing: the cap rises again as
+// logins get in.
 func (s *Store) dial(ctx context.Context) (*conn, error) {
-	c, err := s.connect(ctx)
-	if errors.Is(err, mailstore.ErrConnLimit) {
+	var (
+		n      int
+		retire []*conn
+		probe  bool
+	)
+	c, err := s.connectWith(ctx, nil, &seatHooks{
+		room: func() bool {
+			if !s.pool.roomForDial() {
+				return false
+			}
+			probe = s.pool.probeDial()
+			return true
+		},
+		probe:  func() bool { return probe },
+		capped: func() { n, retire = s.pool.softCap(false, probe) },
+	})
+	switch {
+	case errors.Is(err, errNoSeat):
+		// No login went out; pool.take waits or reports busy.
+	case errors.Is(err, mailstore.ErrConnLimit):
 		s.connLimited(s.pool.shrink())
+	case errors.Is(err, auth.ErrSessionLimit):
+		for _, r := range retire {
+			s.pool.logout(r)
+		}
+		s.opts.Logger.Info("server refused a login while other sessions are open; pool capped at what it holds", "account", s.acct.Name, "pool", n)
 	}
 	return c, err
 }
+
+// seatHooks tie a dial to the pool's seats, under the login gate, so no
+// other dial of the store logs in between: room runs once the gate is
+// held, and a false answer ends the dial with errNoSeat before the
+// credentials are asked for; beforeDial runs once the credentials are in
+// hand, just before the login goes out; probe says the dial is a growth
+// probe, whose refusal goes to RejectedProbe; freed says it goes into a
+// seat known to be free, whose refusal goes to RejectedSeatFree; capped
+// runs, still under the gate, when the server's refusal is read as its
+// session limit (auth.ErrSessionLimit).
+type seatHooks struct {
+	room       func() bool
+	beforeDial func()
+	probe      func() bool
+	freed      func() bool
+	capped     func()
+}
+
+// checkSeat checks the password on the seat of c, a connection coming
+// back to a capped pool (pool.claimCheck), in one step under the login
+// gate: with credentials in hand it logs c out, gives the server
+// seatSettle to free the seat, and logs in again into it. No other dial of
+// the store can take the seat between. A working password gets in, and
+// the new connection takes c's place; a refusal is of a password meeting
+// a free seat (auth.Manager.RejectedSeatFree), and c's slot is given up.
+// When no login can go out, such as while IMAP waits for a retry window,
+// c goes back as it is.
+//
+// The check outlives the call that returned c, so it runs on the store's
+// own context, which Close cancels: a check Close catches sends nothing
+// more, and its connection goes back to the closed pool, which logs it
+// out. The login has the dial timeout of its own, from when it goes out.
+//
+//nolint:contextcheck // the check outlives the call that returned c; s.checks bounds it to the store's life.
+func (s *Store) checkSeat(c *conn) {
+	defer s.returned()
+	ctx := s.checks
+	closed := false
+	nc, err := s.connectWith(ctx, nil, &seatHooks{
+		room: func() bool { return !s.pool.isClosed() },
+		beforeDial: func() {
+			_ = c.Close() // the seat is what the check needs; LOGOUT's outcome changes nothing
+			closed = true
+			if s.seatSettle > 0 {
+				t := time.NewTimer(s.seatSettle)
+				defer t.Stop()
+				select {
+				case <-t.C:
+				case <-ctx.Done():
+				}
+			}
+		},
+		freed: func() bool { return true },
+	})
+	switch {
+	case !closed:
+		s.pool.unclaimCheck()
+		s.pool.put(c)
+	case err == nil:
+		s.pool.put(nc)
+	default:
+		s.opts.Logger.Info("password check on a freed seat failed", logAttrs(err, "account", s.acct.Name)...)
+		s.pool.forget()
+	}
+}
+
+// errTableFull is a foreground call the pool cannot serve: it holds no
+// connection, and an inferred session limit allows it none until the cap
+// lapses. It matches auth.ErrSessionLimit and mailstore.ErrUnavailable.
+var errTableFull = fmt.Errorf("%w: %w: the server's session table is full of the account's other sessions; chainmail tries again within 30 minutes", mailstore.ErrUnavailable, auth.ErrSessionLimit)
 
 // connLimited logs that the server refused a connection for being over
 // its limit and the pool's cap is now n, and tells OnConnLimit.
@@ -363,28 +503,54 @@ func (s *Store) ProbeDial(ctx context.Context) (io.Closer, error) {
 }
 
 // connect logs in on a fresh connection and sorts what went wrong.
-func (s *Store) connect(ctx context.Context) (*conn, error) { return s.connectWith(ctx, nil) }
+func (s *Store) connect(ctx context.Context) (*conn, error) { return s.connectWith(ctx, nil, nil) }
+
+// errNoSeat is a pooled dial that sent no login: by the time it held the
+// login gate, an inferred session limit had capped the pool below it. It
+// matches auth.ErrSessionLimit and mailstore.ErrUnavailable.
+var errNoSeat = fmt.Errorf("%w: %w: the pool is at the server's session table", mailstore.ErrUnavailable, auth.ErrSessionLimit)
 
 // connectWith is connect, with unilateral, when set, hearing what the server
 // reports unprompted. Watch connections pass one.
-func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.UnilateralDataHandler) (*conn, error) {
+// seat, when set, ties the dial to the pool's seats (seatHooks).
+func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.UnilateralDataHandler, seat *seatHooks) (*conn, error) {
 	select {
 	case s.loginGate <- struct{}{}:
 		defer func() { <-s.loginGate }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	if seat != nil && seat.room != nil && !seat.room() {
+		return nil, errNoSeat
+	}
 	creds, err := s.creds.Credentials(ctx, s.acct.Name)
+	if errors.Is(err, auth.ErrRetrying) {
+		return nil, fmt.Errorf("%w: %w", mailstore.ErrUnavailable, err)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if seat != nil && seat.beforeDial != nil {
+		seat.beforeDial()
 	}
 	sess, err := Dial(ctx, s.acct.IMAP, creds, DialOptions{RootCAs: s.opts.RootCAs, Timeout: s.dialTimeout, unilateral: unilateral})
 	switch {
 	case err == nil:
+		sess.release = s.creds.Accepted(s.acct.Name, creds)
 		return newConn(sess, s.opts.CommandTimeout, s.opts.Now), nil
 	case errors.Is(err, auth.ErrRejected):
-		s.creds.Rejected(s.acct.Name, creds)
-		return nil, &auth.RejectedError{Hint: rejectedHint(s.acct), Err: err}
+		kind := refusalPlain
+		switch {
+		case seat != nil && seat.freed != nil && seat.freed():
+			kind = refusalSeatFree
+		case seat != nil && seat.probe != nil && seat.probe():
+			kind = refusalProbe
+		}
+		err := s.refused(creds, err, kind)
+		if seat != nil && seat.capped != nil && errors.Is(err, auth.ErrSessionLimit) {
+			seat.capped()
+		}
+		return nil, err
 	case isConnLimit(err):
 		return nil, fmt.Errorf("%w: %w: %s refused another connection: %w", mailstore.ErrUnavailable, mailstore.ErrConnLimit, s.acct.Name, err)
 	case ctx.Err() != nil:
@@ -410,6 +576,59 @@ func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.Unilater
 		// A transport or TLS failure, or a BYE, before the credentials went
 		// out: worth a fresh connection.
 		return nil, fmt.Errorf("%w: %w", errConnLost, err)
+	}
+}
+
+// refused tells the Credentialer the server refused creds, and returns the
+// error the login ends with. Only a parked account's error matches
+// auth.ErrRejected. A refusal read as the server's session cap leaves the
+// account unavailable, and so does one of a password that logged in
+// before, until its retry. The session cap is only inferred, from the
+// account's other sessions, so it is not mailstore.ErrConnLimit and no
+// limit is recorded for it (dial).
+//
+// kind says what dial was refused: a growth probe's refusal goes to
+// RejectedProbe, and one into a seat the pool freed to RejectedSeatFree.
+func (s *Store) refused(creds auth.Credentials, err error, kind refusalKind) error {
+	verdict := s.creds.Rejected
+	switch kind {
+	case refusalProbe:
+		verdict = s.creds.RejectedProbe
+	case refusalSeatFree:
+		verdict = s.creds.RejectedSeatFree
+	case refusalPlain:
+	}
+	return s.verdictError(verdict(s.acct.Name, creds), err)
+}
+
+// refusalKind says what dial a refused login was.
+type refusalKind int
+
+const (
+	refusalPlain    refusalKind = iota
+	refusalProbe                // a growth probe past a lapsed soft cap
+	refusalSeatFree             // into a seat the pool freed to check the password
+)
+
+// verdictError is the error a refused login ends with, given what the
+// Credentialer made of the refusal.
+func (s *Store) verdictError(verdict, err error) error {
+	// The server's reply, without the auth.ErrRejected that Dial wrapped
+	// it in, for the errors that must not match it.
+	reply := errLogin
+	if ie := (*imap.Error)(nil); errors.As(err, &ie) {
+		reply = ie
+	}
+	var rejected *auth.RejectedError
+	switch {
+	case errors.Is(verdict, auth.ErrSessionLimit):
+		return fmt.Errorf("%w: %s: %w: %w", mailstore.ErrUnavailable, s.acct.Name, verdict, reply)
+	case errors.Is(verdict, auth.ErrRetrying):
+		return fmt.Errorf("%w: %w: %w", mailstore.ErrUnavailable, verdict, reply)
+	case errors.As(verdict, &rejected) && rejected.Hint != "":
+		return &auth.RejectedError{Hint: rejected.Hint, Err: err}
+	default:
+		return &auth.RejectedError{Hint: rejectedHint(s.acct), Err: err}
 	}
 }
 

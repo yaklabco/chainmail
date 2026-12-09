@@ -31,6 +31,11 @@ type User struct {
 	// credentials. Tests use it to make the server report trouble, such as
 	// NO [UNAVAILABLE].
 	LoginError error
+	// Refuse, when set, is asked about every login for this user after
+	// LoginError, and a non-nil answer refuses the login with it. Tests
+	// use it to refuse some logins and not others, as a server with a
+	// passing fault does.
+	Refuse func() error
 	// Logins, when set, counts this user's login attempts, whatever their outcome.
 	Logins *atomic.Int32
 	// ByeOnLogin hangs up with an untagged BYE in reply to every login
@@ -46,6 +51,9 @@ type User struct {
 	// login past it gets NO [LIMIT], as a server over its connection limit
 	// answers. A session stops counting once its connection has closed.
 	MaxConns int
+	// LimitError, when set, answers a login past MaxConns in place of NO
+	// [LIMIT], such as a bare NO, as some servers answer one.
+	LimitError error
 	// Conns, when set, counts this user's logged-in sessions. Start makes
 	// one for a MaxConns user that has none.
 	Conns *atomic.Int32
@@ -129,10 +137,18 @@ func (s *session) Login(username, password string) error {
 	if ok && u.LoginError != nil {
 		return u.LoginError
 	}
+	if ok && u.Refuse != nil {
+		if err := u.Refuse(); err != nil {
+			return err
+		}
+	}
 	counting := ok && u.Conns != nil
 	if counting {
 		if n := int(u.Conns.Add(1)); u.MaxConns > 0 && n > u.MaxConns {
 			u.Conns.Add(-1)
+			if u.LimitError != nil {
+				return u.LimitError
+			}
 			return &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeLimit, Text: "Too many simultaneous connections"}
 		}
 	}

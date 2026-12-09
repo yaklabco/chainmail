@@ -477,7 +477,7 @@ func TestPrepareReturnsAHoldAsAResult(t *testing.T) {
 			}
 			built := compose.Message{Raw: []byte("From: me@example.com\r\nSubject: hi\r\n\r\nhi\r\n"), MessageID: "p@example.com", EnvelopeFrom: acct.Address, EnvelopeTo: tt.to}
 			job := sendJob{acct: acct, build: func(context.Context) (compose.Message, error) { return built, nil }}
-			msg, held, conn, err := c.prepare(ctx, job)
+			msg, held, conn, _, err := c.prepare(ctx, job)
 			if conn != nil {
 				t.Errorf("prepare returned a connection: %v", conn)
 			}
@@ -673,7 +673,13 @@ func (f fixedCredentials) Credentials(context.Context, string) (auth.Credentials
 	return auth.Credentials(f), nil
 }
 
-func (fixedCredentials) Rejected(string, auth.Credentials) {}
+func (fixedCredentials) Accepted(string, auth.Credentials) func() { return func() {} }
+
+func (fixedCredentials) Rejected(string, auth.Credentials) error { return auth.ErrRejected }
+
+func (fixedCredentials) RejectedProbe(string, auth.Credentials) error { return auth.ErrRejected }
+
+func (fixedCredentials) RejectedSeatFree(string, auth.Credentials) error { return auth.ErrRejected }
 
 // TestSMTPAuthRejectionAndHolds runs a send whose SMTP server refuses the
 // account's credentials while its IMAP server takes them, through the real

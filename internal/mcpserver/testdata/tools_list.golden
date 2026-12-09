@@ -6564,7 +6564,7 @@
                 "type": "boolean"
               },
               "auth_detail": {
-                "description": "why auth is required and what the user should run",
+                "description": "why auth is required and what the user should run, or when a retrying account tries again",
                 "type": "string"
               },
               "auth_method": {
@@ -6572,7 +6572,7 @@
                 "type": "string"
               },
               "auth_state": {
-                "description": "ok, or required when the user must log in again",
+                "description": "ok; retrying when the server refused a login that worked before and chainmail tries again by itself; or required when the user must log in again",
                 "type": "string"
               },
               "name": {

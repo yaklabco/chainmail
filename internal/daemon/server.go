@@ -280,7 +280,7 @@ func New(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("daemon: policy: %w", err)
 	}
-	authOpts := append([]auth.Option{auth.WithClock(opts.Now)}, opts.AuthOptions...)
+	authOpts := append([]auth.Option{auth.WithClock(opts.Now), auth.WithLogger(opts.Logger)}, opts.AuthOptions...)
 	s := &Server{
 		opts:          opts,
 		auth:          auth.NewManager(opts.Config, opts.Vault, authOpts...),

@@ -123,7 +123,7 @@ func TestSetSecretFailureKeepsRejectedCredentialsParked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.auth.Rejected("host", creds)
+	_ = s.auth.Rejected("host", creds)
 	requireAuthState(t, s, true)
 
 	err = setSecretDirect(ctx, s, auth.PasswordSecret("host"), nil)

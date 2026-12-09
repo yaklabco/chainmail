@@ -252,6 +252,11 @@ func checkDoveItemFallback(t *testing.T, h *daemontest.Harness, seed doveItemSee
 		Cursor: &start, Limit: 200, Filter: &chainmailv1.WatchFilter{Item: id, Kinds: []string{"item_mail"}},
 	})
 	for _, ev := range moved.GetEvents() {
+		if ev.GetKind() != "item_mail" {
+			// Status and gap events pass every item filter, such as a
+			// watch that only reaches watching after the cursor.
+			continue
+		}
 		t.Errorf("the archive of old mail raised item_mail event %d for %s, want none", ev.GetId(), ev.GetRef())
 	}
 
