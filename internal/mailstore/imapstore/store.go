@@ -442,8 +442,8 @@ func (s *Store) refused(creds auth.Credentials, err error) error {
 	var rejected *auth.RejectedError
 	switch {
 	case errors.Is(verdict, auth.ErrSessionLimit):
-		return fmt.Errorf("%w: %w: %s refused a login while other sessions are logged in: %w",
-			mailstore.ErrUnavailable, mailstore.ErrConnLimit, s.acct.Name, reply)
+		return fmt.Errorf("%w: %w: %s: %w: %w",
+			mailstore.ErrUnavailable, mailstore.ErrConnLimit, s.acct.Name, verdict, reply)
 	case errors.Is(verdict, auth.ErrRetrying):
 		return fmt.Errorf("%w: %w: %w", mailstore.ErrUnavailable, verdict, reply)
 	case errors.As(verdict, &rejected) && rejected.Hint != "":

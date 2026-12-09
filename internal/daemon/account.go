@@ -166,9 +166,10 @@ func (a *accountService) test(ctx context.Context, name string) (*chainmailv1.Te
 		return resp, nil
 	}
 	if refusedIMAP {
-		// The IMAP server refused credentials that logged in before, so
-		// the account waits to retry them; SMTP does not send them meanwhile.
-		resp.Smtp = &chainmailv1.Check{Reason: api.ReasonServerUnavailable, Error: "not attempted: the IMAP server refused the same credentials; chainmail retries later"}
+		// The IMAP server refused credentials that logged in before, or
+		// refused them while it held other sessions of them. Either way
+		// they are not sent again for the test.
+		resp.Smtp = &chainmailv1.Check{Reason: api.ReasonServerUnavailable, Error: "not attempted: the IMAP server refused the same credentials, which logged in before"}
 		return resp, nil
 	}
 	resp.Smtp, _ = a.check(ctx, name, creds, a.s.auth.RejectedSMTP, func(ctx context.Context) ([]string, error) {

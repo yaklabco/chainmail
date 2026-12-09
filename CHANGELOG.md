@@ -9,12 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The auth state `retrying`, `AUTH_STATE_RETRYING` in the API, with the next attempt in `auth_retry_at`. `chainmail accounts list` shows it, with the time in the DETAIL column.
+- The auth state `retrying`, `AUTH_STATE_RETRYING` in the API, with the next attempt in `auth_retry_at`. `chainmail accounts list` shows it, with the time in the DETAIL column, and the MCP tool `list_accounts` reports it as `retrying`.
 
 ### Fixed
 
 - One refused login no longer parks an account whose credentials logged in before. Some servers refuse a good password for a while, and Mailwright refuses a login past its per-account session cap with a NO that has no response code. Such an account now retries after 2, 10 and 30 minutes, one login per window across every caller, and parks on the fourth refusal in a row. Any login that gets in ends the retrying state. Calls meanwhile fail with `SERVER_UNAVAILABLE` rather than `AUTH_REQUIRED`. Credentials that have never logged in still park on the first refusal, so a typo cannot lock the account out. SMTP refusals follow the same rule.
-- A login refused while other sessions of the account are logged in with the same credentials counts as the server's session limit, not a bad password: the pool shrinks and the account keeps working. The same holds after the same password is stored again. At most two refusals in a row are read so.
+- A login refused while other sessions of the account are logged in with the same credentials counts as the server's session limit, not a bad password, and never parks the account. The same holds after the same password is stored again. The first two such refusals in a row shrink the pool. Later ones hold the account's logins to one per retry window.
+- Calendar requests no longer send the credentials of an account that is retrying a refused login, and a calendar request that succeeds ends the retrying state.
 - The connection-limit probe no longer parks the account. Other logins of the account wait while the probe holds the server's session table, so none of them is refused for it.
 
 - An invite from one of your accounts to another is now an invite on the guest account. Calendars judged who you are by every account's address at once, so the guest account counted as the organizer. The invite was left out of `chainmail invites`, and answering it was refused. Each account now knows you by its own address only. The send policy still allows every account's address. The daemon recomputes the stored events when it opens `calendar.db`. A new event that invites another of your accounts now asks that account to answer, like any guest. Invites the old reading hid show up in `chainmail invites` but raise no `invite` event.

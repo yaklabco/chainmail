@@ -414,12 +414,7 @@ func (s *Server) probeLocked(ctx context.Context, acct config.ResolvedAccount, o
 	// the account's other logins until the probe has logged out keeps them
 	// from meeting the full table, which some servers answer with a bare
 	// NO that reads like a wrong password.
-	probeCtx, endHold, err := s.auth.Exclusive(ctx, acct.Name)
-	if err != nil {
-		return err
-	}
-	n, err := limits.Probe(probeCtx, p.ProbeDial, s.lim.probeOpts)
-	endHold()
+	n, err := s.probeHolding(ctx, acct, p)
 	if err != nil {
 		// A cancelled probe returns no count, and a failed one no cap.
 		return err
@@ -436,6 +431,18 @@ func (s *Server) probeLocked(ctx context.Context, acct config.ResolvedAccount, o
 	res.limit = l
 	res.pool = pool
 	return nil
+}
+
+// probeHolding runs the probe while it holds acct's other logins
+// (auth.Manager.Exclusive), and lets them go once every probe connection
+// has logged out.
+func (s *Server) probeHolding(ctx context.Context, acct config.ResolvedAccount, p prober) (int, error) {
+	probeCtx, endHold, err := s.auth.Exclusive(ctx, acct.Name)
+	if err != nil {
+		return 0, err
+	}
+	defer endHold()
+	return limits.Probe(probeCtx, p.ProbeDial, s.lim.probeOpts)
 }
 
 // auditEntry is the probe's audit row: the cap and pool on success, the

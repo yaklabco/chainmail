@@ -16,12 +16,12 @@ Cutting a release is now at https://chainmail.sh/docs/developers/releasing.
 
 A server can refuse a good password for a while. Mailwright answers a login past its per-account session cap with a NO that carries no response code, which reads the same as a wrong password. So chainmail parks an account at once only when its credentials have never logged in since they were stored. A refusal of credentials that have logged in leaves the account `retrying`:
 
-- Calls and watches on the account fail with `SERVER_UNAVAILABLE` and a hint giving the next attempt. Nothing sends the credentials until then.
-- The first retry goes out 2 minutes after the refusal, the next 10 minutes after the second refusal, and the last 30 minutes after the third. Each window lets one login through, whichever caller asks first.
-- Any login that gets in ends the retrying state, and the account works as before.
+- Calls and watches on the account fail with `SERVER_UNAVAILABLE` and a hint giving the next attempt. Nothing sends the credentials until then. Calendar requests wait too: they never use the retry, which is left to mail.
+- The first retry goes out 2 minutes after the refusal, the next 10 minutes after the second refusal, and the rest 30 minutes apart. Each window lets one login through, whichever mail caller asks first.
+- Any login that gets in ends the retrying state, and the account works as before. A calendar request that succeeds counts too.
 - A fourth refusal in a row parks the account as `auth required`, about 42 minutes after the first. Then run `chainmail secret set accounts/<name>`, or `chainmail auth login <name>` for an OAuth account.
 
-A refusal while other sessions of the account are logged in with the same credentials is read as the server's session limit, not a bad password. The connection pool shrinks by one, and the auth state does not change. At most two refusals in a row are read so. A third, with no login between, is treated as a refusal of the credentials, so a password revoked while an IDLE session stays open is not resent on every dial.
+A refusal while other IMAP sessions of the account are logged in with the same credentials is read as the server's session limit, not a bad password. That holds after the same password is stored again, too. The first two such refusals in a row shrink the connection pool by one each and change nothing else. Later ones hold the account's logins as a retry does, one per window, so a password revoked while an IDLE session stays open is not resent on every dial. But the account never parks while a session with the same credentials is open: a server that let them in is not refusing them. Once those sessions close, refusals count towards parking again. SMTP refusals are never read as a session limit.
 
 `chainmail accounts probe`, which also runs after `chainmail secret set`, opens connections until the server refuses one. While it runs, other logins of the account wait until it has logged out, so none of them meets the session table the probe fills.
 

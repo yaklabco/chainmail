@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -472,5 +475,161 @@ func TestExclusiveWaitEndsWithTheContext(t *testing.T) {
 	}
 	if _, _, err := f.m.Exclusive(ctx, "host"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("second Exclusive = %v, want the context's deadline", err)
+	}
+}
+
+// TestWaiterOnAHoldDoesNotResendAParkedPassword covers a login that waited
+// for the probe's hold while the probe's own login parked the account: the
+// waiter must get AUTH_REQUIRED, not the refused password.
+func TestWaiterOnAHoldDoesNotResendAParkedPassword(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "typo")
+	probeCtx, end, err := f.m.Exclusive(t.Context(), "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := f.m.Credentials(probeCtx, "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan error, 1)
+	go func() {
+		c, err := f.m.Credentials(t.Context(), "host")
+		if err == nil && c.Secret != "" {
+			err = errors.New("got the parked password")
+		}
+		got <- err
+	}()
+	time.Sleep(20 * time.Millisecond) // let the waiter block on the hold
+	_ = f.m.Rejected("host", probe)
+	end()
+	if err := <-got; !errors.Is(err, auth.ErrAuthRequired) {
+		t.Errorf("waiter's Credentials = %v, want ErrAuthRequired", err)
+	}
+}
+
+// TestRefusalsWhileSessionsAreOpenNeverPark covers the account's own
+// sessions holding the server's session table for a long time: refusals
+// hold its logins, one per window, but the account never parks while a
+// session of the same password is open. Once the sessions close, refusals
+// count towards parking again.
+func TestRefusalsWhileSessionsAreOpenNeverPark(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "pw")
+	release := f.m.Accepted("host", f.credentials(t, "host"))
+	for range 2 {
+		if err := f.m.Rejected("host", f.credentials(t, "host")); !errors.Is(err, auth.ErrSessionLimit) {
+			t.Fatalf("Rejected = %v, want ErrSessionLimit", err)
+		}
+	}
+	wait := []time.Duration{2 * time.Minute, 10 * time.Minute, 30 * time.Minute, 30 * time.Minute, 30 * time.Minute, 30 * time.Minute}
+	for i, w := range wait {
+		requireRetrying(t, f.m.Rejected("host", f.credentials(t, "host")), f.clock.Now().Add(w))
+		if i < len(wait)-1 {
+			f.clock.Advance(w)
+		}
+	}
+	requireState(t, f, "host", auth.State{Retrying: true, RetryAt: f.clock.Now().Add(30 * time.Minute)})
+	release()
+	for range 4 {
+		f.clock.Advance(30 * time.Minute)
+		err := f.m.Rejected("host", f.credentials(t, "host"))
+		var rejected *auth.RejectedError
+		if errors.As(err, &rejected) {
+			requireState(t, f, "host", auth.State{Required: true})
+			return
+		}
+	}
+	t.Fatal("the account never parked once its sessions closed")
+}
+
+func TestCalendarRequestsNeverTakeTheRetryWindow(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "pw")
+	requireRetrying(t, f.m.Rejected("host", f.proven(t, "host")), f.clock.Now().Add(2*time.Minute))
+	f.clock.Advance(2 * time.Minute)
+	c, err := f.m.HTTPClient("host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		resp, err := c.Get(srv.URL)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, auth.ErrRetrying) {
+			t.Fatalf("calendar request while retrying = %v, want ErrRetrying", err)
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("calendar server got %d requests while retrying, want 0", n)
+	}
+	// The window is still there for mail.
+	f.credentials(t, "host")
+}
+
+func TestCalendarSuccessProvesThePassword(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	t.Cleanup(srv.Close)
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "pw")
+	c, err := f.m.HTTPClient("host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	requireRetrying(t, f.m.Rejected("host", f.credentials(t, "host")), f.clock.Now().Add(2*time.Minute))
+}
+
+// flakyStore fails every read while fail is set.
+type flakyStore struct {
+	*memStore
+	fail atomic.Bool
+}
+
+func (s *flakyStore) Get(name string) ([]byte, error) {
+	if s.fail.Load() {
+		return nil, errors.New("vault unreadable")
+	}
+	return s.memStore.Get(name)
+}
+
+func TestFailedReadHandsBackTheRetryWindow(t *testing.T) {
+	t.Parallel()
+	cfg, err := config.Parse([]byte(testConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &clock{now: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
+	store := &flakyStore{memStore: &memStore{m: map[string][]byte{auth.PasswordSecret("host"): []byte("pw")}}}
+	m := auth.NewManager(cfg, store, auth.WithClock(c.Now))
+	creds, err := m.Credentials(t.Context(), "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Accepted("host", creds)()
+	_ = m.Rejected("host", creds)
+	c.Advance(2 * time.Minute)
+	store.fail.Store(true)
+	if _, err := m.Credentials(t.Context(), "host"); err == nil || errors.Is(err, auth.ErrRetrying) {
+		t.Fatalf("Credentials with the vault failing = %v, want the vault's error", err)
+	}
+	store.fail.Store(false)
+	if _, err := m.Credentials(t.Context(), "host"); err != nil {
+		t.Errorf("Credentials once the vault reads again = %v, want the window no login used", err)
 	}
 }

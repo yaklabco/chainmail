@@ -142,6 +142,8 @@ type Manager struct {
 	live map[string]map[fingerprint]int
 	// exclusive holds the accounts whose logins one caller has to itself.
 	exclusive map[string]*exclusive
+	// fpKey keys the fingerprints of live sessions' secrets.
+	fpKey [32]byte
 }
 
 // Option configures a Manager.
@@ -197,6 +199,7 @@ func NewManager(cfg *config.Config, store SecretStore, opts ...Option) *Manager 
 	for _, opt := range opts {
 		opt(m)
 	}
+	rand.Read(m.fpKey[:]) // crypto/rand.Read never fails
 	m.tokenClient = withRedirectPolicy(m.httpClient, nil, errTokenRedirect, refuseRedirect)
 	m.discoveryClient = withRedirectPolicy(m.httpClient, sameOrigin, errRedirectHost, sameHostRedirect)
 	return m
@@ -252,6 +255,13 @@ func (m *Manager) State(account string) (State, error) {
 // caller, so no other connection sends the secret meanwhile. While another
 // caller holds the account's logins (Exclusive), it waits.
 func (m *Manager) Credentials(ctx context.Context, account string) (Credentials, error) {
+	return m.credentials(ctx, account, false)
+}
+
+// credentials is Credentials. A passive caller, which never reports how
+// its login went, never takes a retry window: while the account is
+// retrying it gets the RetryError, and sends nothing.
+func (m *Manager) credentials(ctx context.Context, account string, passive bool) (Credentials, error) {
 	acct, err := m.cfg.Account(account)
 	if err != nil {
 		return Credentials{}, err
@@ -262,7 +272,7 @@ func (m *Manager) Credentials(ctx context.Context, account string) (Credentials,
 	if err := m.awaitExclusive(ctx, account); err != nil {
 		return Credentials{}, err
 	}
-	attempt, err := m.admit(account)
+	adm, err := m.admit(account, passive)
 	if err != nil {
 		return Credentials{}, err
 	}
@@ -272,8 +282,12 @@ func (m *Manager) Credentials(ctx context.Context, account string) (Credentials,
 	} else {
 		c, err = m.oauthCredentials(ctx, acct)
 	}
-	c.attempt = attempt
-	return c, err
+	if err != nil {
+		m.unadmit(account, adm)
+		return Credentials{}, err
+	}
+	c.attempt = adm.attempt
+	return c, nil
 }
 
 // passwordCredentials reads account's password like a seqlock: the
