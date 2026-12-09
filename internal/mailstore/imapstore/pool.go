@@ -286,6 +286,8 @@ const (
 	softLapse    = 30 * time.Minute
 	maxSoftLapse = 16 * time.Hour
 	verifyEvery  = 30 * time.Minute
+	// checkAgain is how soon a check that could send no login runs again.
+	checkAgain = time.Minute
 )
 
 // claimCheck reports whether a borrowed connection coming back should be
@@ -293,14 +295,34 @@ const (
 // capped or probing, and the time has come. A claim sets the next time.
 // The connection stays counted in open until the check puts it, or its
 // replacement, back (put) or gives its slot up (forget).
+//
+// No check is claimed while a foreground call waits for a connection, which
+// should get this one at once, or while the pool is over its cap, when the
+// connection is to log out anyway.
 func (p *pool[C]) claimCheck() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed || (!p.softOn && !p.lapsed) || p.opts.now().Before(p.verifyAt) {
+	if p.closed || (!p.softOn && !p.lapsed) || p.opts.now().Before(p.verifyAt) ||
+		p.waiting > 0 || p.open > p.capLocked() {
 		return false
 	}
 	p.verifyAt = p.opts.now().Add(verifyEvery)
 	return true
+}
+
+// unclaimCheck lets a check that sent no login, such as while IMAP waits
+// for a retry window, run again soon rather than verifyEvery on.
+func (p *pool[C]) unclaimCheck() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.verifyAt = p.opts.now().Add(checkAgain)
+}
+
+// isClosed reports whether the pool has closed.
+func (p *pool[C]) isClosed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
 }
 
 // forget gives up the slot of a borrowed connection that has already

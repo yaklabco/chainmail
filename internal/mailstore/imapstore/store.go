@@ -174,6 +174,11 @@ type Store struct {
 	// connection out and logging in into its seat, for the server to free
 	// it: defaultSeatSettle, unless a test shrinks it.
 	seatSettle time.Duration
+	// checks is the context password checks run on (checkSeat), which
+	// outlive the calls that returned their connections. Close cancels it
+	// with stopChecks.
+	checks     context.Context //nolint:containedctx // the store's own lifetime, which Close ends
+	stopChecks context.CancelFunc
 	// nsWait, when a test sets it, runs as a call starts waiting for
 	// another call's namespace discovery to finish.
 	nsWait func()
@@ -222,6 +227,7 @@ const defaultSeatSettle = 500 * time.Millisecond
 func New(acct config.ResolvedAccount, creds Credentialer, opts Options) *Store {
 	opts = opts.withDefaults()
 	s := &Store{acct: acct, creds: creds, opts: opts, loginGate: make(chan struct{}, 1), nsGate: make(chan struct{}, 1), chunk: chunkSize, dialTimeout: dialTimeout, seatSettle: defaultSeatSettle, after: time.After, watches: map[*watchConn]struct{}{}}
+	s.checks, s.stopChecks = context.WithCancel(context.Background())
 	s.pool = newPool(s.dial, poolOptions{size: opts.PoolSize, noopAfter: opts.NoopAfter, idleLogout: opts.IdleLogout, now: opts.Now})
 	return s
 }
@@ -241,6 +247,7 @@ func (s *Store) gmail() bool { return s.acct.Provider.Gmail }
 // closes stores. Close still waits up to 5 seconds for connections that are
 // out, logging each out as it comes back, and reports any that did not.
 func (s *Store) Close() error {
+	s.stopChecks() // a check of the password in flight sends nothing more
 	idle := make(chan error, 1)
 	go func() { idle <- s.pool.close() }()
 	watched := make(chan error, 1)
@@ -421,24 +428,35 @@ type seatHooks struct {
 // When no login can go out, such as while IMAP waits for a retry window,
 // c goes back as it is.
 //
-//nolint:contextcheck // the check outlives the call that returned c, so it runs on a context of its own, bounded by the dial timeout.
+// The check outlives the call that returned c, so it runs on the store's
+// own context, which Close cancels: a check Close catches sends nothing
+// more, and its connection goes back to the closed pool, which logs it
+// out. The login has the dial timeout of its own, from when it goes out.
+//
+//nolint:contextcheck // the check outlives the call that returned c; s.checks bounds it to the store's life.
 func (s *Store) checkSeat(c *conn) {
 	defer s.returned()
-	ctx, cancel := context.WithTimeout(context.Background(), s.dialTimeout+s.seatSettle)
-	defer cancel()
+	ctx := s.checks
 	closed := false
 	nc, err := s.connectWith(ctx, nil, &seatHooks{
+		room: func() bool { return !s.pool.isClosed() },
 		beforeDial: func() {
 			_ = c.Close() // the seat is what the check needs; LOGOUT's outcome changes nothing
 			closed = true
 			if s.seatSettle > 0 {
-				time.Sleep(s.seatSettle)
+				t := time.NewTimer(s.seatSettle)
+				defer t.Stop()
+				select {
+				case <-t.C:
+				case <-ctx.Done():
+				}
 			}
 		},
 		freed: func() bool { return true },
 	})
 	switch {
 	case !closed:
+		s.pool.unclaimCheck()
 		s.pool.put(c)
 	case err == nil:
 		s.pool.put(nc)

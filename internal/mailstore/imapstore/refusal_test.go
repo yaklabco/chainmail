@@ -1010,3 +1010,26 @@ func TestStoreSeatCheckWaitsForTheRetryWindow(t *testing.T) {
 	}
 	mg.s.release(held[1])
 }
+
+// TestStoreCloseStopsASeatCheck closes the store while a password check
+// waits for its freed seat to settle: Close must not wait out the check,
+// and the check must send no login after Close.
+func TestStoreCloseStopsASeatCheck(t *testing.T) {
+	t.Parallel()
+	var logins atomic.Int32
+	mg, held, conns := fullTableCounted(t, &logins)
+	mg.s.seatSettle = 3 * time.Second
+	mg.s.release(held[0]) // the check runs, as its time has come
+	waitFor(t, func() bool { return conns.Load() < 2 })
+	mg.s.release(held[1])
+	before := logins.Load()
+	start := time.Now()
+	_ = mg.s.Close()
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("Close took %v while a check settled, want it to stop the check", d)
+	}
+	time.Sleep(3500 * time.Millisecond) // past the settle the check would have waited out
+	if n := logins.Load() - before; n != 0 {
+		t.Errorf("%d logins after Close, want 0", n)
+	}
+}
