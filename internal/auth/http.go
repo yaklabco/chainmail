@@ -40,10 +40,11 @@ var errTokenRedirect = errors.New("the token endpoint redirected, which chainmai
 // back as the 3xx response itself, without its Location, so no error ever
 // carries a URL the server chose. It
 // never calls Rejected: a refusal by a calendar server says nothing about
-// mail, so the caller decides what it means. A success does prove the
-// credentials (Accepted). While the account is retrying a refused login,
-// requests fail with a *RetryError and send nothing: the one login a
-// retry window lets through is left to mail, which reports how it went.
+// mail, so the caller decides what it means. Nor does a success prove the
+// credentials: an endpoint may answer without checking them. While the
+// account is retrying a refused login, requests fail with a *RetryError
+// and send nothing: the one login a retry window lets through is left to
+// mail, which reports how it went.
 // Each request is bounded by 30
 // seconds. The transport under it is that of the client WithHTTPClient set,
 // or http.DefaultTransport.
@@ -80,7 +81,7 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		closeBody(req)
 		return nil, ErrPlainHTTP
 	}
-	creds, err := t.m.credentials(req.Context(), t.account, true)
+	creds, err := t.m.credentials(req.Context(), t.account, ProtocolHTTP)
 	if err != nil {
 		closeBody(req)
 		return nil, err
@@ -95,12 +96,7 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		closeBody(req)
 		return nil, fmt.Errorf("unsupported auth method %q", creds.Method)
 	}
-	resp, err := t.base.RoundTrip(out)
-	if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		// HTTP holds no session open, so none is counted as live.
-		t.m.Accepted(t.account, creds)()
-	}
-	return resp, err
+	return t.base.RoundTrip(out)
 }
 
 // closeBody closes a request body that will not be sent, as a RoundTripper

@@ -32,7 +32,7 @@ type Credentialer interface {
 	Accepted(account string, creds auth.Credentials) (release func())
 	// Rejected hears that the server refused creds and says what that
 	// means: an *auth.RejectedError when the account is parked,
-	// auth.ErrSessionLimit when the server is over its session cap, or an
+	// auth.ErrSessionLimit when the server seems over its session cap, or an
 	// *auth.RetryError when the account tries again later.
 	Rejected(account string, creds auth.Credentials) error
 }
@@ -428,9 +428,11 @@ func (s *Store) connectWith(ctx context.Context, unilateral *imapclient.Unilater
 
 // refused tells the Credentialer the server refused creds, and returns the
 // error the login ends with. Only a parked account's error matches
-// auth.ErrRejected: a refusal read as the server's session cap is a
-// connection limit, and one of a password that logged in before leaves the
-// account unavailable until its retry.
+// auth.ErrRejected. A refusal read as the server's session cap leaves the
+// account unavailable, and so does one of a password that logged in
+// before, until its retry. The session cap is only inferred, from the
+// account's other sessions, so it is not mailstore.ErrConnLimit: the pool
+// does not shrink for it and no limit is recorded.
 func (s *Store) refused(creds auth.Credentials, err error) error {
 	verdict := s.creds.Rejected(s.acct.Name, creds)
 	// The server's reply, without the auth.ErrRejected that Dial wrapped
@@ -442,8 +444,7 @@ func (s *Store) refused(creds auth.Credentials, err error) error {
 	var rejected *auth.RejectedError
 	switch {
 	case errors.Is(verdict, auth.ErrSessionLimit):
-		return fmt.Errorf("%w: %w: %s: %w: %w",
-			mailstore.ErrUnavailable, mailstore.ErrConnLimit, s.acct.Name, verdict, reply)
+		return fmt.Errorf("%w: %s: %w: %w", mailstore.ErrUnavailable, s.acct.Name, verdict, reply)
 	case errors.Is(verdict, auth.ErrRetrying):
 		return fmt.Errorf("%w: %w: %w", mailstore.ErrUnavailable, verdict, reply)
 	case errors.As(verdict, &rejected) && rejected.Hint != "":

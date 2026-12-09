@@ -509,12 +509,12 @@ func TestWaiterOnAHoldDoesNotResendAParkedPassword(t *testing.T) {
 	}
 }
 
-// TestRefusalsWhileSessionsAreOpenNeverPark covers the account's own
-// sessions holding the server's session table for a long time: refusals
-// hold its logins, one per window, but the account never parks while a
-// session of the same password is open. Once the sessions close, refusals
-// count towards parking again.
-func TestRefusalsWhileSessionsAreOpenNeverPark(t *testing.T) {
+// TestRefusalsWhileSessionsAreOpenDoNotCountTowardsParking covers the
+// account's own sessions holding the server's session table: refusals hold
+// its logins, one per window, and five refused windows, which would park
+// it with no session open, do not. Once the sessions close, the next
+// refusal reaches the window cap and parks it.
+func TestRefusalsWhileSessionsAreOpenDoNotCountTowardsParking(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	f.set(t, auth.PasswordSecret("host"), "pw")
@@ -577,12 +577,15 @@ func TestCalendarRequestsNeverTakeTheRetryWindow(t *testing.T) {
 	f.credentials(t, "host")
 }
 
-func TestCalendarSuccessProvesThePassword(t *testing.T) {
+// TestCalendarSuccessProvesNothing checks that a calendar request that
+// succeeded does not prove the password: an endpoint may answer without
+// checking credentials, so a refusal of a password only HTTP used parks.
+func TestCalendarSuccessProvesNothing(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	t.Cleanup(srv.Close)
 	f := newFixture(t)
-	f.set(t, auth.PasswordSecret("host"), "pw")
+	f.set(t, auth.PasswordSecret("host"), "typo")
 	c, err := f.m.HTTPClient("host")
 	if err != nil {
 		t.Fatal(err)
@@ -592,7 +595,10 @@ func TestCalendarSuccessProvesThePassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	requireRetrying(t, f.m.Rejected("host", f.credentials(t, "host")), f.clock.Now().Add(2*time.Minute))
+	var rejected *auth.RejectedError
+	if err := f.m.Rejected("host", f.credentials(t, "host")); !errors.As(err, &rejected) {
+		t.Fatalf("Rejected = %v, want a RejectedError: HTTP proves nothing", err)
+	}
 }
 
 // flakyStore fails every read while fail is set.
@@ -631,5 +637,127 @@ func TestFailedReadHandsBackTheRetryWindow(t *testing.T) {
 	store.fail.Store(false)
 	if _, err := m.Credentials(t.Context(), "host"); err != nil {
 		t.Errorf("Credentials once the vault reads again = %v, want the window no login used", err)
+	}
+}
+
+// TestRevokedPasswordUnderALiveSessionParks simulates a password changed
+// on the server while an IDLE session that logged in with it stays open,
+// with a caller asking to log in every minute for a day. Every login is
+// refused. The account must park, after a bounded number of refusals.
+func TestRevokedPasswordUnderALiveSessionParks(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "pw")
+	release := f.m.Accepted("host", f.credentials(t, "host"))
+	defer release()
+	start := f.clock.Now()
+	refused := 0
+	var parkedAt time.Time
+	for range 24 * 60 {
+		c, err := f.m.Credentials(t.Context(), "host")
+		switch {
+		case errors.Is(err, auth.ErrAuthRequired):
+			if parkedAt.IsZero() {
+				parkedAt = f.clock.Now()
+			}
+		case errors.Is(err, auth.ErrRetrying):
+		case err != nil:
+			t.Fatalf("Credentials = %v", err)
+		default:
+			refused++
+			_ = f.m.Rejected("host", c)
+		}
+		f.clock.Advance(time.Minute)
+	}
+	if parkedAt.IsZero() {
+		t.Fatalf("never parked after %d refused logins in 24h", refused)
+	}
+	if refused > 9 {
+		t.Errorf("refused logins = %d, want at most 9: 2 read as a limit, 1 to start the retry, 6 windows", refused)
+	}
+	if d := parkedAt.Sub(start); d > 3*time.Hour {
+		t.Errorf("parked %v after the first refusal, want under 3h", d)
+	}
+	st, err := f.m.State("host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Required || !strings.Contains(st.Detail, "older session") || !strings.Contains(st.Detail, "secret set accounts/host") {
+		t.Errorf("State = %+v, want required with the window-cap hint", st)
+	}
+}
+
+// smtpCredentials returns account's SMTP credentials, failing the test on error.
+func (f *fixture) smtpCredentials(t *testing.T, account string) auth.Credentials {
+	t.Helper()
+	c, err := f.m.SMTPCredentials(t.Context(), account)
+	if err != nil {
+		t.Fatalf("SMTPCredentials(%s): %v", account, err)
+	}
+	return c
+}
+
+// TestSMTPSuccessDoesNotEndAnIMAPRetry covers a password SMTP takes and
+// IMAP refuses: SMTP keeps working, but the IMAP retry goes on and parks
+// the account after its own refusals.
+func TestSMTPSuccessDoesNotEndAnIMAPRetry(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "pw")
+	requireRetrying(t, f.m.Rejected("host", f.proven(t, "host")), f.clock.Now().Add(2*time.Minute))
+	imapLogins := 1
+	for range 24 * 60 {
+		// A send each minute gets in.
+		f.m.Accepted("host", f.smtpCredentials(t, "host"))()
+		if c, err := f.m.Credentials(t.Context(), "host"); err == nil {
+			imapLogins++
+			var rejected *auth.RejectedError
+			if errors.As(f.m.Rejected("host", c), &rejected) {
+				break
+			}
+		}
+		f.clock.Advance(time.Minute)
+	}
+	requireState(t, f, "host", auth.State{Required: true})
+	if imapLogins != 4 {
+		t.Errorf("refused IMAP logins = %d, want 4", imapLogins)
+	}
+}
+
+// TestIMAPSuccessDoesNotEndAnSMTPRetry is the reverse: IMAP takes the
+// password and SMTP refuses it. SMTP AUTH failures stay bounded.
+func TestIMAPSuccessDoesNotEndAnSMTPRetry(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "pw")
+	f.proven(t, "host")
+	smtpLogins := 0
+	for range 24 * 60 {
+		f.m.Accepted("host", f.credentials(t, "host"))()
+		if c, err := f.m.SMTPCredentials(t.Context(), "host"); err == nil {
+			smtpLogins++
+			var rejected *auth.RejectedError
+			if errors.As(f.m.RejectedSMTP("host", c), &rejected) {
+				break
+			}
+		}
+		f.clock.Advance(time.Minute)
+	}
+	requireState(t, f, "host", auth.State{Required: true})
+	if smtpLogins != 4 {
+		t.Errorf("refused SMTP logins = %d, want 4", smtpLogins)
+	}
+}
+
+// TestAnIMAPRetryDoesNotHoldSMTP checks that each protocol's retry gates
+// only its own logins.
+func TestAnIMAPRetryDoesNotHoldSMTP(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.set(t, auth.PasswordSecret("host"), "pw")
+	requireRetrying(t, f.m.Rejected("host", f.proven(t, "host")), f.clock.Now().Add(2*time.Minute))
+	f.smtpCredentials(t, "host")
+	if _, err := f.m.Credentials(t.Context(), "host"); !errors.Is(err, auth.ErrRetrying) {
+		t.Errorf("IMAP Credentials = %v, want ErrRetrying", err)
 	}
 }

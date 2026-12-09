@@ -245,15 +245,19 @@ func TestStoreProbeAtTheSessionCapIsALimit(t *testing.T) {
 		conns = append(conns, c)
 	}
 	_, err := mg.s.ProbeDial(t.Context())
-	if !errors.Is(err, mailstore.ErrConnLimit) || errors.Is(err, auth.ErrRejected) {
-		t.Fatalf("ProbeDial past the cap = %v, want ErrConnLimit and not ErrRejected", err)
+	if !errors.Is(err, auth.ErrSessionLimit) || !errors.Is(err, mailstore.ErrUnavailable) ||
+		errors.Is(err, mailstore.ErrConnLimit) || errors.Is(err, auth.ErrRejected) {
+		t.Fatalf("ProbeDial past the cap = %v, want an inferred session limit: unavailable, not ErrConnLimit or ErrRejected", err)
 	}
 	if st := mg.state(t); st.Required || st.Retrying {
 		t.Errorf("State = %+v, want ok: three sessions with the same password are logged in", st)
 	}
 }
 
-func TestStorePoolGrowthAtTheSessionCapShrinksThePool(t *testing.T) {
+// TestStorePoolGrowthAtTheSessionCapKeepsThePool checks that a refusal
+// only inferred to be the session cap leaves the pool's size alone, as it
+// would a limit the server stated.
+func TestStorePoolGrowthAtTheSessionCapKeepsThePool(t *testing.T) {
 	t.Parallel()
 	ca := tlstest.New(t)
 	ep := imaptest.Start(t, ca, provider.SecurityTLS, imaptest.User{
@@ -269,14 +273,14 @@ func TestStorePoolGrowthAtTheSessionCapShrinksThePool(t *testing.T) {
 		held = append(held, c)
 	}
 	_, err := mg.s.borrow(t.Context(), "", false)
-	if !errors.Is(err, mailstore.ErrConnLimit) || errors.Is(err, auth.ErrRejected) {
-		t.Fatalf("third borrow = %v, want ErrConnLimit and not ErrRejected", err)
+	if !errors.Is(err, auth.ErrSessionLimit) || errors.Is(err, mailstore.ErrConnLimit) || errors.Is(err, auth.ErrRejected) {
+		t.Fatalf("third borrow = %v, want an inferred session limit, not ErrConnLimit or ErrRejected", err)
 	}
 	for _, c := range held {
 		mg.s.release(c)
 	}
-	if n := mg.s.PoolSize(); n != 3 {
-		t.Errorf("pool size = %d, want 3 after one limit refusal", n)
+	if n := mg.s.PoolSize(); n != 4 {
+		t.Errorf("pool size = %d, want 4: an inferred limit does not shrink the pool", n)
 	}
 	if st := mg.state(t); st.Required || st.Retrying {
 		t.Errorf("State = %+v, want ok", st)

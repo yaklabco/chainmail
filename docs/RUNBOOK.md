@@ -14,18 +14,21 @@ Cutting a release is now at https://chainmail.sh/docs/developers/releasing.
 | `retrying` | A server refused a password or token that logged in before. The DETAIL column says when chainmail tries it again. |
 | `auth required` | The credentials are missing, or a server refused them for good. The DETAIL column says what to run. |
 
-A server can refuse a good password for a while. Mailwright answers a login past its per-account session cap with a NO that carries no response code, which reads the same as a wrong password. So chainmail parks an account at once only when its credentials have never logged in since they were stored. A refusal of credentials that have logged in leaves the account `retrying`:
+A server can refuse a good password for a while. Mailwright answers a login past its per-account session cap with a NO that carries no response code, which reads the same as a wrong password. So chainmail parks an account at once only when its credentials have never logged in over IMAP or SMTP since they were stored. A calendar request that succeeds proves nothing, since a calendar server may answer without checking credentials. A refusal of credentials that have logged in leaves the account `retrying`:
 
-- Calls and watches on the account fail with `SERVER_UNAVAILABLE` and a hint giving the next attempt. Nothing sends the credentials until then. Calendar requests wait too: they never use the retry, which is left to mail.
-- The first retry goes out 2 minutes after the refusal, the next 10 minutes after the second refusal, and the rest 30 minutes apart. Each window lets one login through, whichever mail caller asks first.
-- Any login that gets in ends the retrying state, and the account works as before. A calendar request that succeeds counts too.
+- IMAP and SMTP each keep their own retry. A login that gets in over one never ends a retry of the other, and each is bounded on its own, since a server such as Hostinger counts failures of both towards a lockout.
+- While IMAP is retrying, IMAP calls and watches fail with `SERVER_UNAVAILABLE` and a hint giving the next attempt, and nothing sends the credentials over IMAP until then. The same goes for sends while SMTP is retrying. Calendar requests wait while either is retrying: they never use a retry, which is left to mail.
+- The first retry goes out 2 minutes after the refusal, the next 10 minutes after the second refusal, and the rest 30 minutes apart. Each window lets one login through, whichever caller asks first.
+- A login that gets in ends that protocol's retry.
 - A fourth refusal in a row parks the account as `auth required`, about 42 minutes after the first. Then run `chainmail secret set accounts/<name>`, or `chainmail auth login <name>` for an OAuth account.
 
-A refusal while other IMAP sessions of the account are logged in with the same credentials is read as the server's session limit, not a bad password. That holds after the same password is stored again, too. The first two such refusals in a row shrink the connection pool by one each and change nothing else. Later ones hold the account's logins as a retry does, one per window, so a password revoked while an IDLE session stays open is not resent on every dial. But the account never parks while a session with the same credentials is open: a server that let them in is not refusing them. Once those sessions close, refusals count towards parking again. SMTP refusals are never read as a session limit.
+A refusal of an IMAP login while other IMAP sessions of the account are logged in with the same credentials is read as the server's session limit, not a bad password. That holds after the same password is stored again, too. The limit is only inferred, so the connection pool does not shrink for it and no limit is recorded. The first two such refusals in a row change nothing else. Later ones start a retry, one login per window, and do not count towards the fourth refusal that parks. They are bounded anyway: the sixth refused retry window parks the account, about 2 hours 12 minutes after the retry began, with a hint that says the server kept refusing the password while an older session of it stayed logged in. That is what a password changed on the server under a long-lived IDLE session looks like. SMTP refusals are never read as a session limit.
 
-`chainmail accounts probe`, which also runs after `chainmail secret set`, opens connections until the server refuses one. While it runs, other logins of the account wait until it has logged out, so none of them meets the session table the probe fills.
+`chainmail accounts probe`, which also runs after `chainmail secret set`, opens connections until the server refuses one. While it runs, every other login of the account waits until it has logged out, so none of them meets the session table the probe fills.
 
-The daemon logs each step at INFO or WARN with the account name: a refusal that starts retrying, each retry, a login that works again, and parking.
+The daemon logs each step at INFO or WARN with the account and protocol: a refusal that starts retrying, each retry, a login that works again, and parking.
+
+The retry state and the parked state live in the daemon's memory. A restart forgets both: a parked account tries its stored credentials once more, and a retrying one starts over as if nothing had been refused.
 
 ## Calendars
 

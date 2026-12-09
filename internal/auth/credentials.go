@@ -65,6 +65,8 @@ type Credentials struct {
 	// attempt is the account's login attempt when Manager issued these
 	// credentials. Rejected compares it to count concurrent refusals once.
 	attempt uint64
+	// proto is what the credentials were issued for.
+	proto Protocol
 }
 
 // SASL returns a SASL client for c: PLAIN for passwords, XOAUTH2 for OAuth2.

@@ -172,8 +172,16 @@ func (a *accountService) test(ctx context.Context, name string) (*chainmailv1.Te
 		resp.Smtp = &chainmailv1.Check{Reason: api.ReasonServerUnavailable, Error: "not attempted: the IMAP server refused the same credentials, which logged in before"}
 		return resp, nil
 	}
-	resp.Smtp, _ = a.check(ctx, name, creds, a.s.auth.RejectedSMTP, func(ctx context.Context) ([]string, error) {
-		return nil, sender.Probe(ctx, acct.SMTP, creds, sender.DialOptions{RootCAs: a.s.opts.RootCAs})
+	// SMTP keeps a retry state of its own, so it gets credentials of its own.
+	smtpCreds, err := a.s.auth.SMTPCredentials(ctx, name)
+	if err != nil {
+		cerr := toConnectError(err)
+		d := api.Detail(cerr)
+		resp.Smtp = &chainmailv1.Check{Reason: d.GetReason(), Error: "not attempted: " + cerr.Message()}
+		return resp, nil
+	}
+	resp.Smtp, _ = a.check(ctx, name, smtpCreds, a.s.auth.RejectedSMTP, func(ctx context.Context) ([]string, error) {
+		return nil, sender.Probe(ctx, acct.SMTP, smtpCreds, sender.DialOptions{RootCAs: a.s.opts.RootCAs})
 	})
 	return resp, nil
 }

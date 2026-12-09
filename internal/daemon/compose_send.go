@@ -463,7 +463,7 @@ func (c *composeService) dialOutcome(acct config.ResolvedAccount, err error) err
 // refusal of the credentials is an smtpRejectedError, which parks nothing:
 // prepare decides, once the build is done, whether it parks the account.
 func (c *composeService) connect(ctx context.Context, acct config.ResolvedAccount) (*sender.Conn, error) {
-	creds, err := c.s.auth.Credentials(ctx, acct.Name)
+	creds, err := c.s.auth.SMTPCredentials(ctx, acct.Name)
 	if err != nil {
 		return nil, err
 	}

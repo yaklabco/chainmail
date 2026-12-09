@@ -250,18 +250,23 @@ func (m *Manager) State(account string) (State, error) {
 // refresh runs to completion even if ctx ends, bounded by the HTTP client's
 // timeout, because the oauth2 package keeps the context it was built with.
 //
-// While account is retrying after a refusal (Rejected), Credentials hands
-// out one set per backoff window and returns a *RetryError to every other
-// caller, so no other connection sends the secret meanwhile. While another
-// caller holds the account's logins (Exclusive), it waits.
+// Credentials are for IMAP. While IMAP is retrying after a refusal
+// (Rejected), Credentials hands out one set per backoff window and returns
+// a *RetryError to every other caller, so no other IMAP connection sends
+// the secret meanwhile. While another caller holds the account's logins
+// (Exclusive), it waits.
 func (m *Manager) Credentials(ctx context.Context, account string) (Credentials, error) {
-	return m.credentials(ctx, account, false)
+	return m.credentials(ctx, account, ProtocolIMAP)
 }
 
-// credentials is Credentials. A passive caller, which never reports how
-// its login went, never takes a retry window: while the account is
-// retrying it gets the RetryError, and sends nothing.
-func (m *Manager) credentials(ctx context.Context, account string, passive bool) (Credentials, error) {
+// SMTPCredentials is Credentials for SMTP AUTH, whose refusals go to
+// RejectedSMTP. SMTP keeps a retry state of its own.
+func (m *Manager) SMTPCredentials(ctx context.Context, account string) (Credentials, error) {
+	return m.credentials(ctx, account, ProtocolSMTP)
+}
+
+// credentials is Credentials for a login over proto.
+func (m *Manager) credentials(ctx context.Context, account string, proto Protocol) (Credentials, error) {
 	acct, err := m.cfg.Account(account)
 	if err != nil {
 		return Credentials{}, err
@@ -269,10 +274,7 @@ func (m *Manager) credentials(ctx context.Context, account string, passive bool)
 	if hint, ok := m.requiredHint(account); ok {
 		return Credentials{}, &RequiredError{Account: account, Hint: hint}
 	}
-	if err := m.awaitExclusive(ctx, account); err != nil {
-		return Credentials{}, err
-	}
-	adm, err := m.admit(account, passive)
+	adm, err := m.admit(ctx, account, proto)
 	if err != nil {
 		return Credentials{}, err
 	}
@@ -287,6 +289,7 @@ func (m *Manager) credentials(ctx context.Context, account string, passive bool)
 		return Credentials{}, err
 	}
 	c.attempt = adm.attempt
+	c.proto = proto
 	return c, nil
 }
 
@@ -541,10 +544,10 @@ func (m *Manager) retryAt(account string) (time.Time, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st, ok := m.logins[account]
-	if !ok || !st.retrying() {
+	if !ok {
 		return time.Time{}, false
 	}
-	return st.retryAt, true
+	return st.retrying()
 }
 
 // generation returns account's generation, which Credentials carry.
