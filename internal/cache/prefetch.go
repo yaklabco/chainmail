@@ -51,8 +51,9 @@ type prefetchOptions struct {
 	Settings func() config.CacheSettings
 	MaxSize  func() int64
 	Store    *Store
-	// State, when set, pauses the prefetcher while one of the account's
-	// folders is auth_required, reconnecting or error.
+	// State, when set, pauses the prefetcher while the sync states of the
+	// account's folders do (accountPaused), and names the folders in error,
+	// which it skips.
 	State *watch.State
 	// Mail returns the account's store for one download.
 	Mail func(ctx context.Context) (mailstore.Store, func(), error)
@@ -444,10 +445,10 @@ func bodyFailure(err error) string {
 	}
 }
 
-// watchTrouble reads the account's watch states. paused is set while one
-// of its folders is auth_required or reconnecting, which the cache workers
-// wait out for the whole account; failing names the folders in error, which
-// are skipped alone (integration note 12).
+// watchTrouble reads the account's watch states. paused is set while they
+// pause its cache work (accountPaused), which the cache workers wait out
+// for the whole account; failing names the folders in error, which are
+// skipped alone (integration note 12).
 func (p *prefetcher) watchTrouble(ctx context.Context) (paused bool, failing map[string]bool, err error) {
 	if p.o.State == nil {
 		return false, nil, nil
@@ -456,21 +457,8 @@ func (p *prefetcher) watchTrouble(ctx context.Context) (paused bool, failing map
 	if err != nil {
 		return false, nil, err
 	}
-	for _, r := range rows {
-		if r.Account != p.o.Account {
-			continue
-		}
-		switch r.State {
-		case watch.StateAuthRequired, watch.StateReconnecting:
-			paused = true
-		case watch.StateError:
-			if failing == nil {
-				failing = map[string]bool{}
-			}
-			failing[r.Folder] = true
-		}
-	}
-	return paused, failing, nil
+	rows = accountRows(rows, p.o.Account)
+	return accountPaused(rows), erroredFolders(rows), nil
 }
 
 // held reports whether the cap hold stops prefetching: it is set after an

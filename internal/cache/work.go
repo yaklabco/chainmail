@@ -42,8 +42,8 @@ func (a *Account) pokePrefetch() {
 	}
 }
 
-// pausedState reports whether a folder in sync state s pauses the
-// account's cache work. A folder in error does not: the backfill and the
+// pausedState reports whether a folder in sync state s does not sync, so
+// status reports it paused. A folder in error is not: the backfill and the
 // builder skip that folder alone (master plan integration note 12), and a
 // test pins that the other folders keep working.
 func pausedState(s watch.Status) bool {
@@ -53,6 +53,33 @@ func pausedState(s watch.Status) bool {
 	default:
 		return false
 	}
+}
+
+// accountPaused reports whether the sync states of an account's folders,
+// rows, pause its cache work. One folder in auth_required does, since the
+// whole account waits for its credentials. A reconnecting one does only
+// while no other folder syncs, which is what a server that is down looks
+// like. One folder that keeps failing on a server that syncs the others,
+// such as a folder too large for it, must not keep their mail out of the
+// cache.
+func accountPaused(rows []watch.FolderRow) bool {
+	reconnecting, syncing := false, false
+	for _, r := range rows {
+		switch r.State {
+		case watch.StateAuthRequired:
+			return true
+		case watch.StateReconnecting:
+			reconnecting = true
+		case watch.StateWatching, watch.StatePolling, watch.StateBaselined:
+			syncing = true
+		}
+	}
+	return reconnecting && !syncing
+}
+
+// accountRows are the rows of account's folders.
+func accountRows(rows []watch.FolderRow, account string) []watch.FolderRow {
+	return slices.DeleteFunc(rows, func(r watch.FolderRow) bool { return r.Account != account })
 }
 
 // erroredFolders returns the folders of rows whose sync state is error.
@@ -68,16 +95,14 @@ func erroredFolders(rows []watch.FolderRow) map[string]bool {
 	return out
 }
 
-// paused reports whether any of the account's folders is in a sync state
-// that pauses cache work.
+// paused reports whether the sync states of the account's folders pause its
+// cache work (accountPaused).
 func (a *Account) paused(ctx context.Context) (bool, error) {
 	rows, err := a.o.State.Folders(ctx)
 	if err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(rows, func(r watch.FolderRow) bool {
-		return r.Account == a.name && pausedState(r.State)
-	}), nil
+	return accountPaused(accountRows(rows, a.name)), nil
 }
 
 // waitReady blocks while the account is paused, checking again every

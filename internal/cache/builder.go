@@ -263,7 +263,7 @@ type newMail struct {
 }
 
 // fetchNew fetches the headers of a segment's new messages, one batch per
-// folder, once no folder of the account is paused. A folder whose
+// folder, once the account is not paused. A folder whose
 // UIDVALIDITY changed since its events is skipped: its gap follows. A
 // message the fetch no longer finds is left out: its expunged event
 // follows. A message whose headers cannot be read is returned as
