@@ -299,8 +299,9 @@ func TestDropFolder(t *testing.T) {
 	}
 }
 
-// StampSync moves last_sync_at only while the row holds the checkpoint a
-// STATUS confirmed, and touches no other column.
+// StampSync moves last_sync_at, and last_sweep_at when STATUS stood in for a
+// sweep, only while the row holds the checkpoint a STATUS confirmed, and
+// touches no other column.
 func TestStampSync(t *testing.T) {
 	t.Parallel()
 	conn := openDB(t)
@@ -320,7 +321,7 @@ func TestStampSync(t *testing.T) {
 		{"UIDNEXT moved", mailstore.FolderState{UIDValidity: 5, UIDNext: 41, HighestModSeq: 900, CondStore: true}},
 		{"HIGHESTMODSEQ moved", mailstore.FolderState{UIDValidity: 5, UIDNext: 40, HighestModSeq: 901, CondStore: true}},
 	} {
-		ok, err := s.StampSync(t.Context(), "a", "Sent", tt.st, later)
+		ok, err := s.StampSync(t.Context(), "a", "Sent", tt.st, later, true)
 		if err != nil || ok {
 			t.Errorf("%s: StampSync = %v, %v, want false, nil", tt.name, ok, err)
 		}
@@ -329,7 +330,7 @@ func TestStampSync(t *testing.T) {
 		t.Errorf("Folder after refused stamps = %+v, %v, %v, want %+v", got, ok, err, checkpoint)
 	}
 
-	ok, err := s.StampSync(t.Context(), "a", "Sent", mailstore.FolderState{UIDValidity: 5, UIDNext: 40, HighestModSeq: 900, CondStore: true}, later)
+	ok, err := s.StampSync(t.Context(), "a", "Sent", mailstore.FolderState{UIDValidity: 5, UIDNext: 40, HighestModSeq: 900, CondStore: true}, later, false)
 	if err != nil || !ok {
 		t.Fatalf("StampSync = %v, %v, want true, nil", ok, err)
 	}
@@ -339,7 +340,16 @@ func TestStampSync(t *testing.T) {
 		t.Errorf("Folder after StampSync = %+v, %v, %v, want %+v", got, ok, err, want)
 	}
 
-	if ok, err := s.StampSync(t.Context(), "a", "Missing", mailstore.FolderState{UIDValidity: 5}, later); err != nil || ok {
+	later = later.Add(time.Hour)
+	if ok, err := s.StampSync(t.Context(), "a", "Sent", mailstore.FolderState{UIDValidity: 5, UIDNext: 40, HighestModSeq: 900, CondStore: true}, later, true); err != nil || !ok {
+		t.Fatalf("StampSync of a sweep = %v, %v, want true, nil", ok, err)
+	}
+	want.LastSyncAt, want.LastSweepAt = later, later
+	if got, ok, err := s.Folder(t.Context(), "a", "Sent"); err != nil || !ok || !reflect.DeepEqual(got, want) {
+		t.Errorf("Folder after stamping a sweep = %+v, %v, %v, want %+v", got, ok, err, want)
+	}
+
+	if ok, err := s.StampSync(t.Context(), "a", "Missing", mailstore.FolderState{UIDValidity: 5}, later, false); err != nil || ok {
 		t.Errorf("StampSync of a missing row = %v, %v, want false, nil", ok, err)
 	}
 }

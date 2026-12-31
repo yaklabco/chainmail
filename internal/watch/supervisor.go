@@ -319,9 +319,10 @@ type watcher struct {
 	folder string
 	// mode is ModeIdle, or ModePoll on a server without IDLE.
 	mode Mode
-	// lastSweep is when the last sweep pass ran. expungeAt is when an
-	// EXPUNGE asked for the next one, zero when none is pending.
-	lastSweep time.Time
+	// passes is what the folder's passes so far say of the next, across
+	// connections. expungeAt is when an EXPUNGE asked for a sweep, zero
+	// when none is pending.
+	passes    folderPasses
 	expungeAt time.Time
 	// shutdownAt is the one deadline for tearing the connection down once
 	// ctx has ended: ShutdownLogout after the watcher first saw it end,
@@ -422,20 +423,25 @@ func polledFolders(a config.ResolvedAccount) []string {
 // polled is one polled folder's schedule. Only the poller's goroutine uses it.
 type polled struct {
 	folder string
-	// next is when the folder is due, lastSweep when its last sweep ran.
-	next      time.Time
-	lastSweep time.Time
-	// failures counts failed polls since the last success.
+	// next is when the folder is due.
+	next time.Time
+	// failures counts the polls that failed in a row for another reason than
+	// their pass, such as an outage. passes counts those of passes, and says
+	// what the next one is to ask for.
 	failures int
+	passes   folderPasses
+	// swept is the STATUS before the last sweep.
+	swept mailstore.FolderState
 }
 
 // pollLoop polls folders until ctx ends, each every sync.poll, starting at
 // once so they catch up from their checkpoints. On a SyncAuto account it
 // first resolves the polled set again, and again every expunge_sweep
 // (refreshAuto), so folders is only where it starts. A folder's failure
-// stays its own: a missing folder retries every sync.poll and an outage
-// with backoff capped at sync.poll. An auth failure parks the account
-// through p.
+// stays its own: a missing folder retries every sync.poll, an outage with
+// backoff capped at sync.poll, and a pass that fails on a server that
+// answers with backoff capped at expunge_sweep. An auth failure parks the
+// account through p.
 func (s *Supervisor) pollLoop(ctx context.Context, p *parker, folders []string) {
 	sched := make([]*polled, 0, len(folders))
 	for _, f := range folders {
@@ -487,19 +493,28 @@ func (s *Supervisor) pollLoop(ctx context.Context, p *parker, folders []string) 
 // poll of a folder sweeps, then one every ExpungeSweep. A failed status
 // write counts as a failed poll. The error is returned so pollLoop can stop
 // for auth or a store that cannot sync.
+//
+// The backoff is capped at sync.poll while the server cannot be reached, so
+// the folder is current soon after it can. A pass that fails after STATUS
+// answered is no outage, and costs the server its work again each time, so
+// its backoff goes on up to expunge_sweep. One that committed a batch first
+// starts the backoff over: the folder is getting there. A pass that stopped
+// at its share of sync.poll with new mail left makes the folder due again at
+// once, after the other folders that are due.
 func (s *Supervisor) pollFolder(ctx context.Context, pf *polled) error {
 	now := s.clock.Now()
-	sweep := !now.Before(pf.lastSweep.Add(s.settings.ExpungeSweep))
-	res, err := s.pollPass(ctx, pf.folder, sweep)
-	if err == nil {
-		if sweep || res.Baselined {
-			pf.lastSweep = now
-		}
+	res, step, err := s.pollPass(ctx, pf)
+	if err == nil && !res.More {
+		// With new mail left the folder is not current, so its state stays
+		// what it was: the cache trusts a folder that is polling.
 		err = s.settled(ctx, pf.folder, ModePoll, res)
 	}
 	if err == nil {
 		pf.failures = 0
 		pf.next = now.Add(s.syncPoll)
+		if res.More {
+			pf.next = s.clock.Now()
+		}
 		return nil
 	}
 	if ctx.Err() != nil || errors.Is(err, errNoWatcher) || authFailure(err) {
@@ -511,53 +526,83 @@ func (s *Supervisor) pollFolder(ctx context.Context, pf *polled) error {
 		pf.next = s.clock.Now().Add(s.syncPoll)
 		return err
 	}
-	s.logger.Warn("polling a folder failed", "folder", pf.folder, "reason", failureReason(err))
+	s.logger.Warn("polling a folder failed", append([]any{"folder", pf.folder, "reason", failureReason(err)}, step...)...)
 	s.note(ctx, pf.folder, ModePoll, StateReconnecting, "", failureCode(err))
-	pf.next = s.clock.Now().Add(min(Backoff(pf.failures, s.jitter()), s.syncPoll))
-	pf.failures++
+	var wait time.Duration
+	if errors.Is(err, errSync) {
+		limit := max(s.syncPoll, s.settings.ExpungeSweep)
+		wait = min(backoffTo(pf.passes.failures-1, s.jitter(), limit), limit)
+		pf.failures = 0 // STATUS answered
+	} else {
+		wait = min(Backoff(pf.failures, s.jitter()), s.syncPoll)
+		pf.failures++
+	}
+	pf.next = s.clock.Now().Add(wait)
 	return err
 }
 
-// pollPass runs STATUS on folder and then a pass when a sweep is due, the
-// folder has no CONDSTORE or no checkpoint, or its UIDVALIDITY, UIDNEXT or
-// HIGHESTMODSEQ moved. Otherwise it stamps last_sync_at, since STATUS
-// confirmed the checkpoint. Each call holds the store only while it runs.
-func (s *Supervisor) pollPass(ctx context.Context, folder string, sweep bool) (PassResult, error) {
+// pollPass runs STATUS on the folder and then a pass when a sweep is due,
+// the folder has no CONDSTORE or no checkpoint, or its UIDVALIDITY, UIDNEXT
+// or HIGHESTMODSEQ moved. Otherwise it stamps last_sync_at, since STATUS
+// confirmed the checkpoint. A sweep that STATUS proves pointless, since
+// nothing changed from before the last one, counts as run, for maxUnswept at
+// most. Each call holds the store only while it runs. step is the step it
+// got to, as log attributes of a failure: STATUS, or a pass, what that asked
+// for and how long it took.
+func (s *Supervisor) pollPass(ctx context.Context, pf *polled) (res PassResult, step []any, err error) {
+	folder, now := pf.folder, s.clock.Now()
+	step = []any{"step", "status"}
 	w, release, err := s.watcherStore(ctx)
 	if err != nil {
-		return PassResult{}, err
+		return PassResult{}, step, err
 	}
 	st, err := w.FolderState(ctx, folder)
 	release()
 	if err != nil {
-		return PassResult{}, err
+		return PassResult{}, step, err
 	}
-	if !sweep && st.CondStore {
+	sweep := s.sweepDue(&pf.passes, now)
+	pointless := sweep && unchangedSince(pf.swept, st) && now.Sub(pf.passes.lastListed) < maxUnswept
+	if st.CondStore && (!sweep || pointless) {
 		// The stamp lands only when the row holds the checkpoint STATUS
 		// shows, so nothing changed and no pass runs, but the folder is
 		// current: the cache counts a polled folder fresh only while its
 		// last_sync_at is recent. A missing row or a moved checkpoint gets
 		// a pass.
-		stamped, err := s.o.State.StampSync(ctx, s.o.Account.Name, folder, st, s.clock.Now())
+		stamped, err := s.o.State.StampSync(ctx, s.o.Account.Name, folder, st, s.clock.Now(), pointless)
 		if err != nil {
-			return PassResult{}, err
+			return PassResult{}, step, err
 		}
 		if stamped {
-			return PassResult{}, nil
+			pf.passes.current()
+			if pointless {
+				pf.passes.swept(now)
+			}
+			return PassResult{}, step, nil
 		}
 	}
 	w, release, err = s.watcherStore(ctx)
 	if err != nil {
-		return PassResult{}, err
+		return PassResult{}, step, err
 	}
 	defer release()
-	return s.o.Engine.Pass(ctx, s.o.Account.Name, folder, storeSource{W: w, Folder: folder}, PassOptions{Sweep: sweep, Mode: ModePoll})
+	opts := PassOptions{Sweep: sweep, Mode: ModePoll, Batch: pf.passes.batch, Limit: s.syncPoll / pollShare}
+	start := s.clock.Now()
+	res, asked, err := s.o.Engine.pass(ctx, s.o.Account.Name, folder, storeSource{W: w, Folder: folder}, opts)
+	if s.notePass(&pf.passes, opts, res, asked, err, now) {
+		pf.swept = st
+	}
+	return res, []any{
+		"step", "pass", "took", s.clock.Now().Sub(start).Round(time.Millisecond).String(),
+		"sweep", sweep, "batch", asked, "batches", res.Batches,
+	}, err
 }
 
 // session runs one connection on the folder: open, sync, then IDLE or poll
 // and sync after every wake, until an error or the end of ctx. healthy
-// reports whether a pass succeeded on it, which ends an outage. A pass that
-// leaves the connection dead ends the session with errRedial.
+// reports whether a pass succeeded on it, or committed a batch before it
+// failed, which ends an outage. A pass that leaves the connection dead ends
+// the session with errRedial.
 func (w *watcher) session(ctx context.Context) (healthy bool, err error) {
 	if w.folder == "" {
 		if w.folder, err = w.s.resolveAll(ctx); err != nil {
@@ -574,12 +619,13 @@ func (w *watcher) session(ctx context.Context) (healthy bool, err error) {
 	if conn.IdleSupported() {
 		w.mode = ModeIdle
 	}
-	sweep := true // the first pass after a connect always sweeps
+	sweep := w.sweepOnConnect()
 	for {
-		if err = w.pass(ctx, conn, sweep); err != nil {
+		progress, err := w.pass(ctx, conn, sweep)
+		healthy = healthy || progress
+		if err != nil {
 			return healthy, err
 		}
-		healthy = true
 		if r, ok := conn.(mailstore.Redialer); ok && r.NeedsRedial() {
 			return healthy, errRedial
 		}
@@ -591,17 +637,20 @@ func (w *watcher) session(ctx context.Context) (healthy bool, err error) {
 
 // pass runs one engine pass on conn and records the folder as watching or
 // polling. A sweep, or a baseline, restarts the sweep schedule. A status
-// that cannot be recorded fails the pass like a database error.
-func (w *watcher) pass(ctx context.Context, conn mailstore.WatchConn, sweep bool) error {
-	res, err := w.s.o.Engine.Pass(ctx, w.s.o.Account.Name, w.folder, conn, PassOptions{Sweep: sweep, Mode: w.mode})
-	if err != nil {
-		return err
-	}
-	if sweep || res.Baselined {
-		w.lastSweep = w.s.clock.Now()
+// that cannot be recorded fails the pass like a database error. progress
+// reports whether the folder got further: the pass and its status were
+// recorded, or it committed a batch before the source failed.
+func (w *watcher) pass(ctx context.Context, conn mailstore.WatchConn, sweep bool) (progress bool, err error) {
+	opts := PassOptions{Sweep: sweep, Mode: w.mode, Batch: w.passes.batch}
+	res, asked, err := w.s.o.Engine.pass(ctx, w.s.o.Account.Name, w.folder, conn, opts)
+	if w.s.notePass(&w.passes, opts, res, asked, err, w.s.clock.Now()) {
 		w.expungeAt = time.Time{}
 	}
-	return w.s.settled(ctx, w.folder, w.mode, res)
+	if err != nil {
+		return errors.Is(err, errSync) && res.Batches > 0, err
+	}
+	err = w.s.settled(ctx, w.folder, w.mode, res)
+	return err == nil, err
 }
 
 // wait blocks until the folder needs another pass and reports whether that
@@ -629,7 +678,7 @@ func (w *watcher) wait(ctx context.Context, conn mailstore.WatchConn) (sweep boo
 		return false, err
 	}
 	if wake.Expunged && w.expungeAt.IsZero() {
-		at := w.lastSweep.Add(w.s.sweepFloor)
+		at := w.passes.lastSweep.Add(w.s.sweepFloor)
 		if now := w.s.clock.Now(); now.After(at) {
 			at = now
 		}
@@ -745,18 +794,39 @@ func (w *watcher) closeConn(ctx context.Context, conn mailstore.WatchConn) {
 	wg.Wait()
 }
 
-// nextSweep is when the folder's next sweep is due: ExpungeSweep after the
-// last one, or sooner when an EXPUNGE asked for one.
+// nextSweep is when the folder's next sweep is due (sweepAt), or sooner when
+// an EXPUNGE asked for one. An EXPUNGE does not hurry a sweep that failed.
 func (w *watcher) nextSweep() time.Time {
-	due := w.lastSweep.Add(w.s.settings.ExpungeSweep)
-	if !w.expungeAt.IsZero() && w.expungeAt.Before(due) {
+	due := w.s.sweepAt(&w.passes)
+	if w.passes.retrySweep.IsZero() && !w.expungeAt.IsZero() && w.expungeAt.Before(due) {
 		due = w.expungeAt
 	}
 	return due
 }
 
+// sweepOnConnect reports whether the first pass on a new connection sweeps.
+// It does, since nobody heard what was expunged while there was none, with
+// two exceptions. A sweep that failed waits until it is due again. And after
+// a pass that failed, as in a catch-up over many short connections, the
+// sweep waits until the floor after the last one.
+func (w *watcher) sweepOnConnect() bool {
+	if !w.passes.retrySweep.IsZero() {
+		return w.sweepDue()
+	}
+	at := w.passes.lastSweep.Add(w.s.sweepFloor)
+	if w.passes.failures == 0 || !w.s.clock.Now().Before(at) {
+		return true
+	}
+	if w.expungeAt.IsZero() {
+		w.expungeAt = at
+	}
+	return false
+}
+
 // sweepDue reports whether the next pass must sweep.
-func (w *watcher) sweepDue() bool { return !w.nextSweep().After(w.s.clock.Now()) }
+func (w *watcher) sweepDue() bool {
+	return !w.passes.skipSweep && !w.nextSweep().After(w.s.clock.Now())
+}
 
 // watcherStore opens the account's store as a mailstore.Watcher. The caller
 // releases it as soon as its call returns.

@@ -110,9 +110,11 @@ type Store struct {
 	nsPrefix, nsDelim string
 	// Watch state and test hooks, in watch.go. modseq is each folder's
 	// HIGHESTMODSEQ, condstore whether the server advertises CONDSTORE,
-	// and watchFail the error FailWatch set for the next pass.
+	// qresync whether it advertises QRESYNC as well, and watchFail the
+	// error FailWatch set for the next pass.
 	modseq    map[string]uint64
 	condstore bool
+	qresync   bool
 	watchFail error
 	// idle is whether the server advertises IDLE, after the timer Idle
 	// waits on, watches the open watch connections, and idleStarted the

@@ -621,6 +621,100 @@ func TestPassCapsBatch(t *testing.T) {
 	}
 }
 
+// A pass that starts from a small batch doubles it after each one it
+// commits, up to the engine's cap, and one asked to start past the cap
+// starts at it.
+func TestPassGrowsASmallFirstBatch(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		first int
+		want  []int
+	}{
+		{first: 0, want: []int{8, 8}},
+		{first: 1, want: []int{1, 2, 4, 8}},
+		{first: 100, want: []int{8, 8}},
+	} {
+		t.Run(fmt.Sprintf("first %d", tt.first), func(t *testing.T) {
+			t.Parallel()
+			h := newEngineHarness(t, EngineOptions{Batch: 8})
+			src := &folderSource{}
+			src.add(1)
+			h.pass(t, src, PassOptions{Mode: "poll"})
+			src.add(12)
+			src.reqs = nil
+			h.pass(t, src, PassOptions{Mode: "poll", Batch: tt.first})
+			var got []int
+			for _, r := range src.reqs {
+				got = append(got, r.Batch)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("batches asked for = %v, want %v", got, tt.want)
+			}
+			if n := len(h.uids(t)); n != 13 {
+				t.Errorf("%d known UIDs, want 13", n)
+			}
+		})
+	}
+}
+
+// A source that lists new messages but returns none of the few a small
+// batch asks for is asked for more, up to a full batch, so a message it
+// cannot give does not keep back the ones behind it. A full batch of them
+// is errNoProgress.
+func TestPassWidensASmallBatchWithoutProgress(t *testing.T) {
+	t.Parallel()
+	h := newEngineHarness(t, EngineOptions{Batch: 4})
+	none := mailstore.Delta{State: diffState(6, 14, true), More: true}
+	src := &scriptSource{results: []scriptResult{
+		{delta: baselineDelta(1)},
+		{delta: none},
+		{delta: none},
+		{delta: mailstore.Delta{State: diffState(6, 14, true), New: []mailstore.Summary{diffSummary(5, 0)}}},
+	}}
+	h.pass(t, src, PassOptions{Mode: "poll"})
+	h.pass(t, src, PassOptions{Mode: "poll", Batch: 1})
+	var got []int
+	for _, r := range src.reqs[1:] {
+		got = append(got, r.Batch)
+	}
+	if want := []int{1, 2, 4}; !slices.Equal(got, want) {
+		t.Errorf("batches asked for = %v, want %v", got, want)
+	}
+	if row := h.row(t); row.UIDNext != 6 {
+		t.Errorf("row UIDNEXT = %d, want 6", row.UIDNext)
+	}
+
+	src.results = append(src.results, scriptResult{delta: mailstore.Delta{State: diffState(9, 15, true), More: true}})
+	if _, err := h.engine.Pass(t.Context(), "host", "INBOX", src, PassOptions{Mode: "poll"}); !errors.Is(err, errNoProgress) || !errors.Is(err, errSync) {
+		t.Errorf("a full batch without progress = %v, want errNoProgress from the source", err)
+	}
+}
+
+// A pass with a time limit stops after the batch that reaches it and says
+// that more new mail remains.
+func TestPassStopsAtItsLimit(t *testing.T) {
+	t.Parallel()
+	now := engineAt
+	h := newEngineHarness(t, EngineOptions{Batch: 1, Now: func() time.Time {
+		now = now.Add(10 * time.Second)
+		return now
+	}})
+	src := &folderSource{}
+	src.add(1)
+	h.pass(t, src, PassOptions{Mode: "poll"})
+	src.add(9)
+	res := h.pass(t, src, PassOptions{Mode: "poll", Limit: time.Minute})
+	if !res.More || res.Batches == 0 || res.Batches >= 9 {
+		t.Errorf("Pass = %+v, want some of 9 batches and More", res)
+	}
+	if res = h.pass(t, src, PassOptions{Mode: "poll"}); res.More {
+		t.Errorf("Pass without a limit = %+v, want no More", res)
+	}
+	if n := len(h.uids(t)); n != 10 {
+		t.Errorf("%d known UIDs, want 10", n)
+	}
+}
+
 // A batch whose new mail holds a message the source could not read still
 // emits the rest, and the checkpoint moves past that message. A batch whose
 // new mail is all unreadable is progress too, not errNoProgress.

@@ -26,11 +26,12 @@ type AccountStatus struct {
 	Account string
 	Enabled bool
 	// State is the most pressing of: disabled, error (the latest failure
-	// was a cache fault), paused, budget_exhausted (less than one header of
-	// the day's budget left, or the server throttling the account, so
-	// background work waits for 00:00 UTC),
-	// backfilling, prefetching, incomplete (a folder is), ready. over_cap
-	// is file-wide: the daemon applies the Store's OverCap over ready,
+	// was a cache fault), paused (a folder is auth_required or
+	// reconnecting; accountPaused says when the others wait for it),
+	// budget_exhausted (less than one header of the day's budget left, or
+	// the server throttling the account, so background work waits for 00:00
+	// UTC), backfilling, prefetching, incomplete (a folder is), ready.
+	// over_cap is file-wide: the daemon applies the Store's OverCap over ready,
 	// incomplete and prefetching. incomplete is the least pressing state
 	// short of ready because it lasts: work still to do, which ends on its
 	// own, is shown first.

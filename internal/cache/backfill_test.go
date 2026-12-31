@@ -296,6 +296,44 @@ func TestWorkersPauseWhileAuthRequired(t *testing.T) {
 	}
 }
 
+// A folder that alone is reconnecting, such as one a server is too slow to
+// sync, does not stop the account's cache work: the builder still caches new
+// mail of the others, and the backfill goes on. Once no folder syncs, the
+// server is down and the work waits.
+func TestWorkersGoOnWhileOneFolderReconnects(t *testing.T) {
+	t.Parallel()
+	fs := fake.New("acme", false)
+	r := newAcctRig(t, fs, acctAccount(t, "hostinger", []string{"INBOX"}, []string{"INBOX", "Archive"}))
+	fs.Add(acctMsg("INBOX", "old"))
+	r.pass("INBOX")
+	r.pass("Archive")
+	r.setState("INBOX", watch.StateWatching)
+	r.setState("Archive", watch.StateReconnecting)
+	r.start()
+	r.waitBackfilled("INBOX", "Archive")
+	rf := fs.Add(acctMsg("INBOX", "new"))
+	r.passWith("INBOX", false)
+	r.eventually("new inbox mail to be cached", func() (bool, error) {
+		_, cached := r.row(rf)
+		return cached, nil
+	})
+	r.waitApplied()
+
+	r.setState("INBOX", watch.StateReconnecting)
+	fetches := fs.Calls("FetchHeaders")
+	late := fs.Add(acctMsg("INBOX", "late"))
+	r.passWith("INBOX", false) // the folder stays reconnecting
+	r.clock.expectAfter(t, time.Second)
+	if n := fs.Calls("FetchHeaders") - fetches; n != 0 {
+		t.Errorf("FetchHeaders ran %d times with every folder reconnecting", n)
+	}
+	r.setState("INBOX", watch.StateWatching)
+	r.advanceUntil("the builder to resume", time.Second, func() (bool, error) {
+		_, cached := r.row(late)
+		return cached, nil
+	})
+}
+
 // After a uidvalidity gap, backfill fetches the folder again under the
 // new UIDVALIDITY.
 func TestBackfillRefillsAfterUIDValidityGap(t *testing.T) {

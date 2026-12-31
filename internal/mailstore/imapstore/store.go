@@ -52,7 +52,9 @@ type Options struct {
 	// PoolSize caps connections per account. Zero means 3.
 	PoolSize int
 	// CommandTimeout bounds each IMAP command. In a pipeline, each command
-	// that completes gives the rest a fresh timeout. Zero means 20s.
+	// that completes gives the rest a fresh timeout, and in the answer to a
+	// FETCH each message does, so it bounds the server's silence there.
+	// Zero means 20s.
 	CommandTimeout time.Duration
 	// NoopAfter is how long a connection may sit idle before a NOOP checks
 	// it on reuse. Zero means 60s.

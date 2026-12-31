@@ -147,14 +147,17 @@ func (c *conn) findMsgID(ctx context.Context, id uint64) (uint32, error) {
 	return uids[0], nil
 }
 
+// fetch runs one FETCH and returns the messages of the answer. The command
+// timeout bounds the server's silence and not the whole answer (fetchEach):
+// a server that reads each message to build its reply can take far longer
+// than the timeout over a batch it is answering steadily, and giving up on
+// that throws away what it sent, for the next try to ask for again.
 func (c *conn) fetch(ctx context.Context, set imap.UIDSet, opts *imap.FetchOptions) ([]*imapclient.FetchMessageBuffer, error) {
 	var bufs []*imapclient.FetchMessageBuffer
-	err := c.do(ctx, func() error {
-		var err error
-		bufs, err = c.client().Fetch(set, opts).Collect()
-		return err
-	})
-	return bufs, err
+	if err := c.fetchEach(ctx, set, opts, func(b *imapclient.FetchMessageBuffer) { bufs = append(bufs, b) }); err != nil {
+		return nil, err
+	}
+	return bufs, nil
 }
 
 // fetchEach runs one FETCH and passes each message of the answer to each as

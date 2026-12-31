@@ -103,6 +103,13 @@ type PassOptions struct {
 	Sweep bool
 	// Mode is recorded on the folder row: ModeIdle or ModePoll.
 	Mode Mode
+	// Batch caps the new messages of the first batch. Each batch committed
+	// doubles the cap for the next, up to the engine's own. 0, or more than
+	// the engine's cap, means the engine's cap.
+	Batch int
+	// Limit, when set, ends the pass after the batch that reaches it, though
+	// more new mail remains (PassResult.More).
+	Limit time.Duration
 }
 
 // PassResult reports what a Pass did.
@@ -111,6 +118,7 @@ type PassResult struct {
 	Baselined bool // the folder was baselined (first pass or UIDVALIDITY change)
 	CondStore bool
 	Batches   int
+	More      bool // the pass stopped at PassOptions.Limit with new mail left
 }
 
 // Pass syncs one folder until it is current: it repeats while Delta.More,
@@ -128,43 +136,65 @@ type PassResult struct {
 // (mailstore.Redialer) ends the pass there, with no error, and the caller
 // dials again.
 func (e *Engine) Pass(ctx context.Context, account, folder string, src Source, opts PassOptions) (PassResult, error) {
-	var res PassResult
-	sweep := opts.Sweep
+	res, _, err := e.pass(ctx, account, folder, src, opts)
+	return res, err
+}
+
+// pass is Pass. It also returns how many new messages its last batch asked
+// for, so a caller whose pass failed can ask for fewer.
+func (e *Engine) pass(ctx context.Context, account, folder string, src Source, opts PassOptions) (res PassResult, asked int, err error) {
+	start := e.now()
+	sweep, batch := opts.Sweep, e.batch
+	if opts.Batch > 0 {
+		batch = min(opts.Batch, e.batch)
+	}
 	for {
-		more, err := e.step(ctx, account, folder, src, sweep, opts.Mode, &res)
+		more, err := e.step(ctx, account, folder, src, sweep, batch, opts.Mode, &res)
+		if errors.Is(err, errNoProgress) && batch < e.batch {
+			// The source lists messages it does not return, such as one
+			// expunged since, and they fill the small batch. Behind them
+			// there may be mail it does return.
+			batch = min(2*batch, e.batch)
+			continue
+		}
 		if err != nil {
-			return res, err
+			return res, batch, err
 		}
 		if !more {
-			return res, nil
+			return res, batch, nil
 		}
 		if r, ok := src.(mailstore.Redialer); ok && r.NeedsRedial() {
 			// The batch committed, but its connection is dead. The next
 			// connection's pass resumes from the checkpoint.
-			return res, nil
+			return res, batch, nil
+		}
+		if opts.Limit > 0 && e.now().Sub(start) >= opts.Limit {
+			res.More = true
+			return res, batch, nil
 		}
 		sweep = false // the first batch already compared the full UID set
+		batch = min(2*batch, e.batch)
 	}
 }
 
-// step runs one batch and reports whether more new mail remains. Every
-// read happens before the transaction begins: state.db has one connection,
-// so a read inside it would wait for itself.
-func (e *Engine) step(ctx context.Context, account, folder string, src Source, sweep bool, mode Mode, res *PassResult) (bool, error) {
+// step runs one batch of at most batch new messages and reports whether more
+// new mail remains. Every read happens before the transaction begins:
+// state.db has one connection, so a read inside it would wait for itself.
+func (e *Engine) step(ctx context.Context, account, folder string, src Source, sweep bool, batch int, mode Mode, res *PassResult) (bool, error) {
 	prev, ok, err := e.state.Folder(ctx, account, folder)
 	if err != nil {
 		return false, fmt.Errorf("reading sync checkpoint: %w", err)
 	}
-	req := mailstore.SyncRequest{Sweep: sweep, Batch: e.batch, Snippets: e.snippet != nil}
+	req := mailstore.SyncRequest{Sweep: sweep, Batch: batch, Snippets: e.snippet != nil}
 	if ok && prev.UIDValidity != 0 {
 		req.From = mailstore.Checkpoint{UIDValidity: prev.UIDValidity, UIDNext: prev.UIDNext, HighestModSeq: prev.HighestModSeq}
 	}
 	d, err := src.Sync(ctx, req)
 	if err != nil {
-		return false, fmt.Errorf("syncing folder: %w", err)
+		return false, fmt.Errorf("%w: %w", errSync, err)
 	}
 	if d.More && len(d.New) == 0 && len(d.Unreadable) == 0 {
-		return false, errNoProgress
+		return false, fmt.Errorf("%w: %w", errSync, errNoProgress)
 	}
 	// Known UIDs matter only for expunges and comparisons without
 	// CONDSTORE: a sweep (the first batch only) or full flags, on a folder

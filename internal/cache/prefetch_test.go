@@ -523,14 +523,16 @@ func TestPrefetchBudgetChargesEveryBodyReceived(t *testing.T) {
 }
 
 // The prefetcher pauses the whole account while one of its folders is
-// auth_required or reconnecting, skips a folder in error alone, and ignores
-// another account's trouble (integration note 12).
+// auth_required, or one is reconnecting and none syncs, skips a folder in
+// error alone, and ignores another account's trouble (integration note 12).
 func TestPrefetchPausesOnWatchTrouble(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		account string
 		folder  string
 		state   watch.Status
+		// other, when set, is the state of the account's folder Sent.
+		other watch.Status
 		// wait is what the step returns; fetched whether INBOX's body came.
 		wait    time.Duration
 		fetched bool
@@ -538,6 +540,11 @@ func TestPrefetchPausesOnWatchTrouble(t *testing.T) {
 		{account: "acme", folder: "INBOX", state: watch.StateAuthRequired, wait: retryFloor},
 		{account: "acme", folder: "Archive", state: watch.StateAuthRequired, wait: retryFloor},
 		{account: "acme", folder: "INBOX", state: watch.StateReconnecting, wait: retryFloor},
+		{account: "acme", folder: "Archive", state: watch.StateReconnecting, wait: retryFloor},
+		{account: "acme", folder: "Archive", state: watch.StateReconnecting, other: watch.StatePolling, wait: 0, fetched: true},
+		{account: "acme", folder: "Archive", state: watch.StateReconnecting, other: watch.StateReconnecting, wait: retryFloor},
+		{account: "acme", folder: "Archive", state: watch.StateReconnecting, other: watch.StateError, wait: retryFloor},
+		{account: "acme", folder: "Archive", state: watch.StateAuthRequired, other: watch.StatePolling, wait: retryFloor},
 		{account: "acme", folder: "INBOX", state: watch.StateError, wait: prefetchIdle},
 		{account: "acme", folder: "Archive", state: watch.StateError, wait: 0, fetched: true},
 		{account: "acme", folder: "INBOX", state: watch.StateWatching, wait: 0, fetched: true},
@@ -545,7 +552,7 @@ func TestPrefetchPausesOnWatchTrouble(t *testing.T) {
 		{account: "other", folder: "INBOX", state: watch.StateAuthRequired, wait: 0, fetched: true},
 	}
 	for _, tt := range tests {
-		t.Run(tt.account+" "+tt.folder+" "+string(tt.state), func(t *testing.T) {
+		t.Run(tt.account+" "+tt.folder+" "+string(tt.state)+" "+string(tt.other), func(t *testing.T) {
 			t.Parallel()
 			r := newPrefetchRig(t)
 			stateDB, err := db.OpenState(t.Context(), filepath.Join(t.TempDir(), "state.db"))
@@ -556,6 +563,11 @@ func TestPrefetchPausesOnWatchTrouble(t *testing.T) {
 			state := watch.NewState(stateDB)
 			if err := state.SetStatus(t.Context(), tt.account, tt.folder, watch.ModeIdle, tt.state, ""); err != nil {
 				t.Fatal(err)
+			}
+			if tt.other != "" {
+				if err := state.SetStatus(t.Context(), tt.account, "Sent", watch.ModePoll, tt.other, ""); err != nil {
+					t.Fatal(err)
+				}
 			}
 			r.p.o.State = state
 			m := r.add(oneDay, "m")

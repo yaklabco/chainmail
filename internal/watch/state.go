@@ -340,13 +340,15 @@ func writeSet(h hash.Hash, set []string) {
 // holds the checkpoint st confirms (UIDVALIDITY, UIDNEXT and
 // HIGHESTMODSEQ), and reports whether it did. A poll whose STATUS shows
 // nothing changed runs no pass, so this is how it records that the folder
-// is current. No other column changes; a row missing or holding another
-// checkpoint is left alone.
-func (s *State) StampSync(ctx context.Context, account, folder string, st mailstore.FolderState, at time.Time) (bool, error) {
+// is current. With swept set it records at as last_sweep_at too, for a
+// STATUS that proves a sweep would find nothing. No other column changes; a
+// row missing or holding another checkpoint is left alone.
+func (s *State) StampSync(ctx context.Context, account, folder string, st mailstore.FolderState, at time.Time, swept bool) (bool, error) {
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE sync_folders SET last_sync_at = ?
-		 WHERE account = ? AND folder = ? AND uidvalidity = ? AND uidnext = ? AND highest_modseq = ?`,
-		formatTime(at), account, folder, int64(st.UIDValidity), int64(st.UIDNext), int64(st.HighestModSeq))
+		`UPDATE sync_folders SET last_sync_at = ?1,
+		   last_sweep_at = CASE WHEN ?2 THEN ?1 ELSE last_sweep_at END
+		 WHERE account = ?3 AND folder = ?4 AND uidvalidity = ?5 AND uidnext = ?6 AND highest_modseq = ?7`,
+		formatTime(at), boolInt(swept), account, folder, int64(st.UIDValidity), int64(st.UIDNext), int64(st.HighestModSeq))
 	if err != nil {
 		return false, fmt.Errorf("stamping the sync of %s/%s: %w", account, folder, err)
 	}
