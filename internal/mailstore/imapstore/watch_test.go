@@ -295,3 +295,84 @@ func TestWatchStateFetchStallTimesOut(t *testing.T) {
 		})
 	}
 }
+
+// TestSummaryFetchOutlastsCommandTimeout checks that new mail whose summary
+// FETCH takes longer in all than the command timeout, from a server that
+// answers for each message well within it, arrives in one FETCH, on a pass
+// and through FetchSummaries alike. A pass that gave up on the whole answer
+// asked for the same batch again at every poll and never moved its
+// checkpoint.
+func TestSummaryFetchOutlastsCommandTimeout(t *testing.T) {
+	t.Parallel()
+	const (
+		n       = 20
+		delay   = 40 * time.Millisecond // n*delay is twice the timeout
+		timeout = 400 * time.Millisecond
+	)
+	uids := make([]uint32, n)
+	for i := range uids {
+		uids[i] = uint32(i + 1)
+	}
+	newMail := mailstore.SyncRequest{From: mailstore.Checkpoint{UIDValidity: scriptUIDValidity, UIDNext: 1, HighestModSeq: 1}}
+	tests := map[string]func(ctx context.Context, s *Store) ([]mailstore.Summary, error){
+		"a polled folder's pass": func(ctx context.Context, s *Store) ([]mailstore.Summary, error) {
+			d, err := s.SyncFolder(ctx, "INBOX", newMail)
+			return d.New, err
+		},
+		"a watched folder's pass": func(ctx context.Context, s *Store) ([]mailstore.Summary, error) {
+			w, err := s.OpenWatch(ctx, "INBOX")
+			if err != nil {
+				return nil, err
+			}
+			defer func() { _ = w.Close() }() // the pass's error is the one to report
+			d, err := w.Sync(ctx, newMail)
+			return d.New, err
+		},
+		"FetchSummaries": func(ctx context.Context, s *Store) ([]mailstore.Summary, error) {
+			return s.FetchSummaries(ctx, mailstore.Source{Folder: "INBOX", UIDValidity: scriptUIDValidity}, uids, mailstore.SummaryOptions{})
+		},
+	}
+	for name, read := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv := startScriptServer(t, &scriptServer{n: n, condstore: true, summaryDelay: delay})
+			s := scriptStore(t, srv, Options{CommandTimeout: timeout, Retries: -1})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			sums, err := read(ctx, s)
+			if err != nil {
+				t.Fatalf("reading %d summaries: %v", n, err)
+			}
+			if len(sums) != n {
+				t.Fatalf("read %d summaries, want %d", len(sums), n)
+			}
+			for i, sum := range sums {
+				if sum.Ref.UID != uids[i] {
+					t.Errorf("summary %d has UID %d, want %d", i, sum.Ref.UID, uids[i])
+				}
+			}
+			if got := srv.fetches.Load(); got != 1 {
+				t.Errorf("server answered %d FETCHes, want 1", got)
+			}
+		})
+	}
+}
+
+// TestSummaryFetchStallTimesOut checks a server that goes silent partway
+// through a summary FETCH still runs into the command timeout.
+func TestSummaryFetchStallTimesOut(t *testing.T) {
+	t.Parallel()
+	const timeout = 400 * time.Millisecond
+	srv := startScriptServer(t, &scriptServer{n: 10, condstore: true, summaryStallAfter: 3})
+	s := scriptStore(t, srv, Options{CommandTimeout: timeout, Retries: -1})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err := s.SyncFolder(ctx, "INBOX", mailstore.SyncRequest{From: mailstore.Checkpoint{UIDValidity: scriptUIDValidity, UIDNext: 1, HighestModSeq: 1}})
+	if !errors.Is(err, mailstore.ErrUnavailable) || !errors.Is(err, errCommandTimeout) {
+		t.Errorf("SyncFolder = %v, want ErrUnavailable from the command timeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > 10*timeout {
+		t.Errorf("SyncFolder took %v with a %v command timeout", elapsed, timeout)
+	}
+}

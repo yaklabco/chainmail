@@ -76,6 +76,11 @@ type scriptServer struct {
 	// stallBeforeDone makes a state FETCH go silent after answering for
 	// every message, before the tagged OK, until the client hangs up.
 	stallBeforeDone bool
+	// summaryDelay is how long a summary FETCH waits before answering for
+	// each message, and summaryStallAfter, when set, how many messages it
+	// answers for before it goes silent until the client hangs up.
+	summaryDelay      time.Duration
+	summaryStallAfter int
 	// structure, when set, is every message's BODYSTRUCTURE in a summary
 	// FETCH instead of a text/plain part.
 	structure string
@@ -241,7 +246,10 @@ func (srv *scriptServer) serve(conn net.Conn) {
 					send("* 1 FETCH (UID 1 ")
 					return
 				}
-				reply = srv.summaries(rest) + tag + " OK done\r\n"
+				if !srv.summaries(rest, send, r) {
+					return
+				}
+				reply = tag + " OK done\r\n"
 				srv.answered.Add(1)
 			case kind == "FETCH" && !strings.Contains(strings.ToUpper(rest), "BODY"):
 				if !srv.states(tag, rest, send, r) {
@@ -297,11 +305,29 @@ func (srv *scriptServer) body(cmd string, held *[]string) (string, bool) {
 	return data.String(), true
 }
 
-// summaries answers the summary FETCH for each message of the UID set it
-// asks for, echoing the body section asked for with the whole header. It
-// sends BODYSTRUCTURE only when asked, and badStructure's and
+// summaries sends the answer to a summary FETCH for each message of the UID
+// set it asks for, up to the tagged response, and reports whether the
+// connection goes on. Each message waits summaryDelay, and after
+// summaryStallAfter messages it goes silent until the client hangs up.
+func (srv *scriptServer) summaries(rest string, send func(string) bool, r *bufio.Reader) bool {
+	for i, msg := range srv.summaryReplies(rest) {
+		if srv.summaryStallAfter > 0 && i == srv.summaryStallAfter {
+			_, _ = r.ReadString('\n') // returns once the client hangs up; what it read does not matter
+			return false
+		}
+		time.Sleep(srv.summaryDelay)
+		if !send(msg) {
+			return false
+		}
+	}
+	return true
+}
+
+// summaryReplies are the untagged replies to a summary FETCH, one per
+// message, echoing the body section asked for with the whole header.
+// BODYSTRUCTURE comes only when asked for, and badStructure's and
 // badEnvelope's messages in a form the client cannot parse.
-func (srv *scriptServer) summaries(rest string) string {
+func (srv *scriptServer) summaryReplies(rest string) []string {
 	sec := "HEADER"
 	if m := peekSection.FindStringSubmatch(rest); m != nil {
 		sec = m[1]
@@ -311,7 +337,7 @@ func (srv *scriptServer) summaries(rest string) string {
 		encoding = "7bit"
 	}
 	asked := scriptUIDSet(rest, srv.n)
-	var b strings.Builder
+	var out []string
 	for uid := 1; uid <= srv.n; uid++ {
 		if !asked[uid] || srv.hideReduced && uid == srv.badStructure && !strings.Contains(rest, "BODYSTRUCTURE") {
 			continue
@@ -334,11 +360,11 @@ func (srv *scriptServer) summaries(rest string) string {
 		if uid == srv.badEnvelope || srv.badEnvelope < 0 {
 			envelope = "(NIL)" // a date and nothing after it
 		}
-		fmt.Fprintf(&b, "* %d FETCH (UID %d INTERNALDATE \"20-Oct-2026 09:00:00 +0000\" RFC822.SIZE %d FLAGS () "+
+		out = append(out, fmt.Sprintf("* %d FETCH (UID %d INTERNALDATE \"20-Oct-2026 09:00:00 +0000\" RFC822.SIZE %d FLAGS () "+
 			"%sENVELOPE %s BODY[%s] {%d}\r\n%s)\r\n",
-			uid, uid, len(h)+len(srv.bodyOf(uid)), structure, envelope, sec, len(h), h)
+			uid, uid, len(h)+len(srv.bodyOf(uid)), structure, envelope, sec, len(h), h))
 	}
-	return b.String()
+	return out
 }
 
 // countSummary counts a summary FETCH in summarySets.
