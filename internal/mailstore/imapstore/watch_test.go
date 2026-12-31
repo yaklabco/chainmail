@@ -62,6 +62,37 @@ func TestWatchFolderState(t *testing.T) {
 	}
 }
 
+// TestFolderStateModSeqs checks which mod-sequence promises a folder's state
+// carries: none without CONDSTORE or for a folder that keeps none, and that
+// an expunge raises HIGHESTMODSEQ only from a server with QRESYNC.
+func TestFolderStateModSeqs(t *testing.T) {
+	t.Parallel()
+	plain := mailstore.FolderState{UIDValidity: 7, UIDNext: 3}
+	condStore := mailstore.FolderState{UIDValidity: 7, UIDNext: 3, HighestModSeq: 9, CondStore: true}
+	qresync := condStore
+	qresync.ExpungeModSeq = true
+	tests := []struct {
+		name   string
+		caps   []imap.Cap
+		modSeq uint64
+		want   mailstore.FolderState
+	}{
+		{name: "no extension", modSeq: 9, want: plain},
+		{name: "CONDSTORE", caps: []imap.Cap{imap.CapCondStore}, modSeq: 9, want: condStore},
+		{name: "QRESYNC", caps: []imap.Cap{imap.CapCondStore, imap.CapQResync}, modSeq: 9, want: qresync},
+		{name: "QRESYNC on a folder without mod-sequences", caps: []imap.Cap{imap.CapCondStore, imap.CapQResync}, want: plain},
+	}
+	for _, tt := range tests {
+		caps := imap.CapSet{}
+		for _, c := range tt.caps {
+			caps[c] = struct{}{}
+		}
+		if got := folderState(7, 3, tt.modSeq, caps); got != tt.want {
+			t.Errorf("%s: folderState = %+v, want %+v", tt.name, got, tt.want)
+		}
+	}
+}
+
 // TestWatchChangedGmailItems checks a pass fetches X-GM-MSGID and
 // X-GM-LABELS into Changed on a Gmail store, and neither on a standard one,
 // and opens the folder read-only.

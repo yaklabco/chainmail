@@ -55,6 +55,16 @@ func (s *Store) SetCondStore(on bool) {
 	s.condstore = on
 }
 
+// SetQResync says whether a server that advertises CONDSTORE advertises
+// QRESYNC as well, so its states say that an expunge raises HIGHESTMODSEQ
+// (mailstore.FolderState.ExpungeModSeq). In the fake it always does. The
+// default is false.
+func (s *Store) SetQResync(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.qresync = on
+}
+
 // FailWatch makes the next OpenWatch, WatchConn.Sync or SyncFolder fail
 // with err, then clears itself. A nil err clears a pending failure. Fail
 // with one of the watch method names gives a failure that stays.
@@ -191,7 +201,7 @@ func (s *Store) watchableLocked(folder string) error {
 func (s *Store) stateLocked(folder string, condstore bool) mailstore.FolderState {
 	st := mailstore.FolderState{UIDValidity: s.uidValidity[folder], UIDNext: s.nextUID[folder]}
 	if modseq := s.modseq[folder]; condstore && modseq > 0 {
-		st.HighestModSeq, st.CondStore = modseq, true
+		st.HighestModSeq, st.CondStore, st.ExpungeModSeq = modseq, true, s.qresync
 	}
 	return st
 }

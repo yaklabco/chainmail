@@ -46,12 +46,19 @@ const backoffBase = time.Second
 // minutes, scaled by 0.8 + 0.4*jitter. A negative n counts as 0, and
 // jitter is clamped to [0, 1]. Callers pass a uniform random jitter, such
 // as rand.Float64().
-func Backoff(n int, jitter float64) time.Duration {
-	d := backoffBase
-	for i := 0; i < n && d < maxBackoff; i++ {
+func Backoff(n int, jitter float64) time.Duration { return backoffTo(n, jitter, maxBackoff) }
+
+// backoffTo is Backoff with its cap at limit instead of maxBackoff.
+func backoffTo(n int, jitter float64, limit time.Duration) time.Duration {
+	jitter = min(max(jitter, 0), 1)
+	return time.Duration(float64(doubled(backoffBase, n, limit)) * (0.8 + 0.4*jitter))
+}
+
+// doubled is base doubled n times, at most limit. A negative n counts as 0.
+func doubled(base time.Duration, n int, limit time.Duration) time.Duration {
+	d := base
+	for i := 0; i < n && d < limit; i++ {
 		d *= 2
 	}
-	d = min(d, maxBackoff)
-	jitter = min(max(jitter, 0), 1)
-	return time.Duration(float64(d) * (0.8 + 0.4*jitter))
+	return min(d, limit)
 }

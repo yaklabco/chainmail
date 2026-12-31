@@ -17,11 +17,11 @@ import (
 func (s *Store) FolderState(ctx context.Context, folder string) (mailstore.FolderState, error) {
 	var st mailstore.FolderState
 	err := s.withConn(ctx, "", func(c *conn) error {
-		condStore := c.client().Caps().Has(imap.CapCondStore)
+		caps := c.client().Caps()
 		var data *imap.StatusData
 		err := c.do(ctx, func() error {
 			var err error
-			data, err = c.client().Status(folder, &imap.StatusOptions{UIDNext: true, UIDValidity: true, HighestModSeq: condStore}).Wait()
+			data, err = c.client().Status(folder, &imap.StatusOptions{UIDNext: true, UIDValidity: true, HighestModSeq: caps.Has(imap.CapCondStore)}).Wait()
 			return err
 		})
 		if err != nil {
@@ -31,7 +31,7 @@ func (s *Store) FolderState(ctx context.Context, folder string) (mailstore.Folde
 			}
 			return err
 		}
-		st = folderState(data.UIDValidity, uint32(data.UIDNext), data.HighestModSeq, condStore)
+		st = folderState(data.UIDValidity, uint32(data.UIDNext), data.HighestModSeq, caps)
 		return nil
 	})
 	return st, err
@@ -119,10 +119,10 @@ func (s *Store) readNewPart(ctx context.Context, src mailstore.Source, uids []ui
 // folderState is a mailstore.FolderState from what SELECT or STATUS
 // reported. A folder whose server has CONDSTORE but that reports no
 // HIGHESTMODSEQ keeps no mod-sequences, so it syncs as if without CONDSTORE.
-func folderState(uidValidity, uidNext uint32, highestModSeq uint64, condStore bool) mailstore.FolderState {
+func folderState(uidValidity, uidNext uint32, highestModSeq uint64, caps imap.CapSet) mailstore.FolderState {
 	st := mailstore.FolderState{UIDValidity: uidValidity, UIDNext: uidNext}
-	if condStore && highestModSeq > 0 {
-		st.HighestModSeq, st.CondStore = highestModSeq, true
+	if caps.Has(imap.CapCondStore) && highestModSeq > 0 {
+		st.HighestModSeq, st.CondStore, st.ExpungeModSeq = highestModSeq, true, caps.Has(imap.CapQResync)
 	}
 	return st
 }
@@ -175,7 +175,7 @@ func (s *Store) syncPass(ctx context.Context, c *conn, folder string, req mailst
 	if err != nil {
 		return mailstore.Delta{}, nil, err
 	}
-	d := mailstore.Delta{State: folderState(c.uidValidity, c.uidNext, c.highestModSeq, c.client().Caps().Has(imap.CapCondStore))}
+	d := mailstore.Delta{State: folderState(c.uidValidity, c.uidNext, c.highestModSeq, c.client().Caps())}
 	exists := data.NumMessages
 	if view != nil {
 		view.uidValidity, view.uidNext, view.exists = d.State.UIDValidity, d.State.UIDNext, exists

@@ -15,6 +15,11 @@ type FolderState struct {
 	// folder reports a non-zero HIGHESTMODSEQ (a NOMODSEQ folder syncs the
 	// full-flags way).
 	CondStore bool
+	// ExpungeModSeq is set with CondStore when the server raises
+	// HIGHESTMODSEQ for an expunge too, as RFC 7162 requires of one that
+	// advertises QRESYNC. Two equal states then mean nothing at all changed
+	// between them. Without it an expunge can leave no trace in the state.
+	ExpungeModSeq bool
 }
 
 // Checkpoint is where a folder's last sync pass left off.

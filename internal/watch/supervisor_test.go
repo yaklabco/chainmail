@@ -1082,8 +1082,10 @@ func TestSupervisorParksEveryLoopMidSession(t *testing.T) {
 }
 
 // A polled folder whose STATUS or pass fails reports reconnecting once,
-// retries with backoff capped at sync.poll, reports polling again after the
-// first success, and starts the backoff over for the next outage.
+// retries with backoff, reports polling again after the first success, and
+// starts the backoff over for the next outage. The backoff is capped at
+// sync.poll while STATUS fails, and not while only the pass does
+// (TestSupervisorPollerSpacesOutAPassThatKeepsFailing).
 func TestSupervisorPollerBacksOffOutages(t *testing.T) {
 	t.Parallel()
 	unavailable := fmt.Errorf("%w: test outage", mailstore.ErrUnavailable)
@@ -1092,10 +1094,11 @@ func TestSupervisorPollerBacksOffOutages(t *testing.T) {
 		method string // the fake method that fails
 		outage error
 		reason string // the last error the folder's row records
+		third  time.Duration
 	}{
-		{name: "STATUS fails", method: "FolderState", outage: unavailable, reason: "SERVER_UNAVAILABLE"},
-		{name: "the pass fails", method: "SyncFolder", outage: unavailable, reason: "SERVER_UNAVAILABLE"},
-		{name: "the pass is malformed", method: "SyncFolder", outage: fmt.Errorf("%w: test", mailstore.ErrMalformed), reason: "MALFORMED_RESPONSE"},
+		{name: "STATUS fails", method: "FolderState", outage: unavailable, reason: "SERVER_UNAVAILABLE", third: 3 * time.Second},
+		{name: "the pass fails", method: "SyncFolder", outage: unavailable, reason: "SERVER_UNAVAILABLE", third: Backoff(2, 0.5)},
+		{name: "the pass is malformed", method: "SyncFolder", outage: fmt.Errorf("%w: test", mailstore.ErrMalformed), reason: "MALFORMED_RESPONSE", third: Backoff(2, 0.5)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1121,10 +1124,10 @@ func TestSupervisorPollerBacksOffOutages(t *testing.T) {
 			r.clock.Advance(Backoff(0, 0.5))
 			r.clock.expectAfter(t, Backoff(1, 0.5))
 			r.clock.Advance(Backoff(1, 0.5))
-			r.clock.expectAfter(t, acct.SyncPoll) // Backoff(2, 0.5) is 4s, capped at the 3s poll
+			r.clock.expectAfter(t, tt.third)
 
 			fs.Fail(tt.method, nil)
-			r.clock.Advance(acct.SyncPoll)
+			r.clock.Advance(tt.third)
 			r.waitFor("new event for during", supNew("Sent", "during"))
 			r.waitFor("Sent polling again", supStatus("Sent", StatePolling))
 			r.clock.expectAfter(t, acct.SyncPoll)
